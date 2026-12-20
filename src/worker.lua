@@ -172,7 +172,7 @@ function worker.perform(job, send, cancelled, yt, fs)
 	closeDownloader()
 	if not ok then
 		collectgarbage("collect")
-		fs.delete(outPath .. ".part")
+		fs.delete(naming.partialPath(outPath))
 		if downloadOk == CANCELLED then
 			send({ kind = "cancelled", id = job.id })
 		else
@@ -181,7 +181,7 @@ function worker.perform(job, send, cancelled, yt, fs)
 		return
 	end
 	if not downloadOk then
-		fs.delete(outPath .. ".part")
+		fs.delete(naming.partialPath(outPath))
 		send({ kind = "error", id = job.id, message = downloadErr or "the download failed" })
 		return
 	end

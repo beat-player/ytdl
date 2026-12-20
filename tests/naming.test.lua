@@ -84,3 +84,10 @@ test.it("uses the subfolder as the album or falls back to the channel", function
 	test.equal(naming.album("", "Some Channel"), "Some Channel")
 	test.equal(naming.album(nil, nil), "YouTube")
 end)
+
+test.it("names hidden partial files with the final extension", function()
+	test.equal(naming.partialPath("/music/YouTube/Artist - Song.webm"), "/music/YouTube/.Artist - Song.part.webm")
+	test.equal(naming.partialPath("jawed - Me at the zoo.m4a"), ".jawed - Me at the zoo.part.m4a")
+	test.equal(naming.partialPath("C:\\Music\\Song.m4a"), "C:\\Music\\.Song.part.m4a")
+	test.equal(naming.partialPath("/music/song"), "/music/.song.part")
+end)

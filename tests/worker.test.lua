@@ -259,7 +259,7 @@ test.it("reports a failed download and cleans its partial file", function()
 	local last = assert(events[#events])
 	test.equal(last.kind, "error")
 	test.equal(last.message, "HTTP 403")
-	test.equal(fs.deleted[1], "/music/YouTube/Artist - Song.webm.part")
+	test.equal(fs.deleted[1], "/music/YouTube/.Artist - Song.part.webm")
 end)
 
 test.it("cancels before starting when the cancel channel already has a request", function()
@@ -308,7 +308,7 @@ test.it("cancels mid-download from the progress callback and removes the partial
 	local kinds = {}
 	for _, event in ipairs(events) do kinds[#kinds + 1] = event.kind end
 	test.equal(table.concat(kinds, ","), "started,cancelled")
-	test.equal(fs.deleted[1], "/music/YouTube/Artist - Song.webm.part")
+	test.equal(fs.deleted[1], "/music/YouTube/.Artist - Song.part.webm")
 	test.equal(fake.state.closed, true)
 end)
 
@@ -335,5 +335,5 @@ test.it("turns a downloader exception into an error event", function()
 	test.equal(last.kind, "error")
 	local message = assert(last.message)
 	test.truthy(message:find("connection reset", 1, true) ~= nil)
-	test.equal(fs.deleted[1], "/music/YouTube/Artist - Song.webm.part")
+	test.equal(fs.deleted[1], "/music/YouTube/.Artist - Song.part.webm")
 end)

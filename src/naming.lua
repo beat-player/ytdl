@@ -108,6 +108,19 @@ function naming.availableName(artist, title, id, ext, exists)
 	return stem .. " [" .. fallback .. "]." .. ext
 end
 
+--- The hidden temporary file a download writes before moving it into place: it keeps the final
+--- extension so Android's scoped storage accepts it in a shared media folder, and the leading
+--- dot keeps the scanner from reading a half-written file.
+---@param path string
+---@return string
+function naming.partialPath(path)
+	local dir, base = path:match("^(.*[/\\])([^/\\]+)$")
+	if dir == nil then dir, base = "", path end
+	local stem, ext = base:match("^(.+)(%.[^%.]+)$")
+	if stem == nil or stem == "" then stem, ext = base, "" end
+	return dir .. "." .. stem .. ".part" .. ext
+end
+
 --- A format setting or message value as the container yt downloads: Opus is WebM, AAC is M4A.
 ---@param format unknown
 ---@return "webm"|"m4a"

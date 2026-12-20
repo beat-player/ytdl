@@ -4,6 +4,7 @@
 local wonderland = require("wonderland")
 local ui = require("beat-ui")
 local cache = require("beat-ui.cache")
+local measure = require("beat-ui.measure")
 local url = require("beat-ytdl.url")
 local byteFormat = require("beat-ytdl.format")
 local downloads = require("beat-ytdl.downloads")
@@ -88,7 +89,6 @@ end
 ---@field error wonderland.StyleBuilder
 ---@field listHead wonderland.StyleBuilder
 ---@field listTitle wonderland.StyleBuilder
----@field panel wonderland.StyleBuilder
 ---@field rowTop wonderland.StyleBuilder
 ---@field label wonderland.StyleBuilder
 ---@field labelWide wonderland.StyleBuilder
@@ -96,9 +96,12 @@ end
 ---@field statusDone wonderland.StyleBuilder
 ---@field statusError wonderland.StyleBuilder
 ---@field detail wonderland.StyleBuilder
----@field detailError wonderland.StyleBuilder
 ---@field empty wonderland.StyleBuilder
 ---@field emptyText wonderland.StyleBuilder
+---@field inner number
+---@field detailSize number
+---@field detailHeight number
+---@field panelChrome number
 ---@field fieldWidth number
 ---@field formatLabelWidth number
 ---@field formatButtonWidth number
@@ -106,7 +109,6 @@ end
 ---@field buttonWidth number
 ---@field headerHeight number
 ---@field formHeight number
----@field panelHeight number
 
 local INPUT_HEIGHT = 38
 local FORMAT_HEIGHT = 36
@@ -126,17 +128,21 @@ local function buildStyles(ctx, column, gap)
 	local formatLabelWidth = ctx:px(70)
 	local formatButtonWidth = ctx:px(132)
 	local fieldWidth = column - ctx:px(120) - ctx:px(8)
-	local detailHeight = math.floor(ctx:type("sm") * 1.4)
+	local detailSize = ctx:type("sm")
+	local detailHeight = math.floor(detailSize * 1.4)
 	local errorHeight = detailHeight
 	local titleHeight = math.floor(ctx:type("xxl") * 1.25)
 	local copyHeight = detailHeight
 	local headerHeight = titleHeight + ctx:space(4) + copyHeight
 	local formHeight = ctx:px(INPUT_HEIGHT) + ctx:px(8) + errorHeight + ctx:px(8) + ctx:px(FORMAT_HEIGHT)
-	local panelHeight = ctx:px(24) + ctx:px(26) + detailHeight + ctx:px(4) + ctx:px(12)
+	local panelChrome = ctx:px(24) + ctx:px(26) + ctx:px(4) + ctx:px(12)
 	return {
 		headerHeight = headerHeight,
 		formHeight = formHeight,
-		panelHeight = panelHeight,
+		inner = inner,
+		detailSize = detailSize,
+		detailHeight = detailHeight,
+		panelChrome = panelChrome,
 		header = sty():w(column):h(headerHeight):column():gap(ctx:space(4)),
 		title = ctx:s():w(column):h(titleHeight):text(ctx:type("xxl")):weight("bold"):fg(ctx:color("text")):ellipsis(),
 		copy = ctx:s():w(column):h(copyHeight):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis(),
@@ -147,18 +153,13 @@ local function buildStyles(ctx, column, gap)
 		error = ctx:s():w(column):h(errorHeight):text(ctx:type("sm")):fg(ctx:color("danger")):ellipsis(),
 		listHead = sty():row():w(column):h(ctx:px(30)):align("center"):justify("space-between"),
 		listTitle = ctx:s():text(ctx:type("lg")):weight("semibold"):fg(ctx:color("text")),
-		panel = sty()
-			:w(column):h(panelHeight):column():pad(ctx:px(pad))
-			:gap(ctx:px(6)):radius(ctx:radius("md")):bg(ctx:color("surface"))
-			:border(ctx:px(1), ctx:color("border")),
 		rowTop = sty():row():w(inner):h(ctx:px(26)):gap(ctx:px(8)):align("center"),
 		label = ctx:s():w(labelWidthWithButton):text(ctx:type("sm")):weight("medium"):fg(ctx:color("text")):ellipsis(),
 		labelWide = ctx:s():w(labelWidth):text(ctx:type("sm")):weight("medium"):fg(ctx:color("text")):ellipsis(),
 		status = ctx:s():w(statusWidth):text(ctx:type("xs")):fg(ctx:color("muted")):ellipsis(),
 		statusDone = ctx:s():w(statusWidth):text(ctx:type("xs")):fg(ctx:color("success")):ellipsis(),
 		statusError = ctx:s():w(statusWidth):text(ctx:type("xs")):fg(ctx:color("danger")):ellipsis(),
-		detail = ctx:s():w(inner):h(detailHeight):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis(),
-		detailError = ctx:s():w(inner):h(detailHeight):text(ctx:type("sm")):fg(ctx:color("danger")):ellipsis(),
+		detail = ctx:s():w(inner):h(detailHeight):text(detailSize):fg(ctx:color("muted")):ellipsis(),
 		empty = sty():row():w(column):h(ctx:px(56)):align("center"):justify("center"):radius(ctx:radius("md")):bg(ctx:color("surface")),
 		emptyText = ctx:s():text(ctx:type("sm")):fg(ctx:color("faint")),
 		fieldWidth = fieldWidth,
@@ -167,6 +168,84 @@ local function buildStyles(ctx, column, gap)
 		statusWidth = statusWidth,
 		buttonWidth = buttonWidth
 	}
+end
+
+---@param ctx beat.ui.Context
+---@param column number
+---@param height number
+---@return wonderland.StyleBuilder
+local function panelStyle(ctx, column, height)
+	return sty():w(column):h(height):column():pad(ctx:px(12)):gap(ctx:px(6)):radius(ctx:radius("md"))
+		:bg(ctx:color("surface")):border(ctx:px(1), ctx:color("border"))
+end
+
+---@param ctx beat.ui.Context
+---@param inner number
+---@param height number
+---@return wonderland.StyleBuilder
+local function errorDetailStyle(ctx, inner, height)
+	return ctx:s():w(inner):h(height):text(ctx:type("sm")):fg(ctx:color("danger"))
+end
+
+---@type table<string, { text: string, lines: number }>
+local wrappedMessages = {}
+local wrappedCount = 0
+
+--- Breaks an error message into explicit lines that fit `width`: Wonderland draws the lines it is
+--- given and breaks none itself, and the whole message has to remain readable. A long path is cut
+--- at a UTF-8 code point where no space or separator fits.
+---@param value string
+---@param size number
+---@param width number
+---@return string text
+---@return number lines
+local function wrapMessage(value, size, width)
+	local key = width .. ":" .. size .. ":" .. value
+	local known = wrappedMessages[key]
+	if known ~= nil then return known.text, known.lines end
+
+	---@param text string
+	---@return string
+	local function trimmed(text)
+		return (text:gsub(" +$", ""))
+	end
+	---@param candidate string
+	---@return boolean
+	local function fits(candidate)
+		return measure.estimate(candidate, size, 0.55) <= width
+	end
+	---@type string[]
+	local lines = {}
+	local line = ""
+	for piece in value:gmatch("[^ \\/]*[ \\/]*") do
+		if piece ~= "" then
+			if line == "" or fits(trimmed(line .. piece)) then
+				line = line .. piece
+			else
+				lines[#lines + 1] = trimmed(line)
+				line = piece
+			end
+			while not fits(trimmed(line)) do
+				local at, cut = 1, 0
+				while at <= #line do
+					local byte = line:byte(at) or 0
+					local step = byte < 0x80 and 1 or byte < 0xE0 and 2 or byte < 0xF0 and 3 or 4
+					local nextAt = math.min(#line + 1, at + step)
+					if cut ~= 0 and not fits(line:sub(1, nextAt - 1)) then break end
+					cut, at = nextAt - 1, nextAt
+				end
+				if cut == 0 then cut = math.max(1, at - 1) end
+				lines[#lines + 1] = line:sub(1, cut)
+				line = line:sub(cut + 1)
+			end
+		end
+	end
+	local last = trimmed(line)
+	if last ~= "" or #lines == 0 then lines[#lines + 1] = last end
+	local result = { text = table.concat(lines, "\n"), lines = #lines }
+	if wrappedCount >= 64 then wrappedMessages, wrappedCount = {}, 0 end
+	wrappedMessages[key], wrappedCount = result, wrappedCount + 1
+	return result.text, result.lines
 end
 
 ---@type beat.PageSurface
@@ -315,7 +394,18 @@ function page.view(app, pageInstance, window)
 			elseif job.status == "error" then
 				statusStyle = styles.statusError
 			end
-			local detailStyle = job.status == "error" and styles.detailError or styles.detail
+			local detailText = job.detail or ""
+			local detailLines = 1
+			if job.status == "error" then
+				detailText, detailLines = wrapMessage(detailText, styles.detailSize, styles.inner)
+			end
+			local detailHeight = styles.detailHeight * detailLines
+			local panelHeight = styles.panelChrome + detailHeight
+			local detailStyle = styles.detail
+			if job.status == "error" then
+				detailStyle = cache.of(ctx, errorDetailStyle, "ytdlErrorDetail", styles.inner, detailHeight)
+			end
+			local panel = cache.of(ctx, panelStyle, "ytdlPanel", column, panelHeight)
 
 			local cancelable = job.status == "queued" or job.status == "starting" or job.status == "downloading"
 			local topChildren = {
@@ -350,9 +440,9 @@ function page.view(app, pageInstance, window)
 				indeterminate = true
 			end
 
-			children[#children + 1] = div():style(styles.panel):children({
+			children[#children + 1] = div():style(panel):children({
 				div():style(styles.rowTop):children(topChildren),
-				text(job.detail or ""):style(detailStyle),
+				text(detailText):style(detailStyle),
 				ui.progressBar(ctx, {
 					value = barValue,
 					indeterminate = indeterminate,
@@ -360,7 +450,7 @@ function page.view(app, pageInstance, window)
 					tone = tone
 				})
 			})
-			sum += styles.panelHeight
+			sum += panelHeight
 		end
 	end
 
