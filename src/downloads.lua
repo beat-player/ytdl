@@ -99,9 +99,21 @@ local searchRules = require("beat-ytdl.search")
 ---@field custom true
 ---@field id number
 
+---@class beat.ytdl.DownloadAgainMessage: beat.MessageFields
+---@field type "ytdl:downloadAgain"
+---@field custom true
+---@field id number
+
 ---@class beat.ytdl.ClearMessage: beat.MessageFields
 ---@field type "ytdl:clear"
 ---@field custom true
+
+---@class beat.ytdl.SearchRequest
+---@field query string
+---@field kind "video"|"playlist"
+---@field continuation string?
+---@field append boolean
+---@field token number
 
 ---@class beat.ytdl.SearchState
 ---@field query string
@@ -111,7 +123,10 @@ local searchRules = require("beat-ytdl.search")
 ---@field loading boolean
 ---@field error string?
 ---@field token number
----@field handle threading.Handle?
+---@field handle threading.PoolHandle?
+---@field cancel threading.Channel?
+---@field jobToken number?
+---@field queuedJob beat.ytdl.SearchRequest?
 ---@field pending boolean
 ---@field pendingAt number?
 ---@field requestQuery string?
@@ -120,7 +135,7 @@ local searchRules = require("beat-ytdl.search")
 ---@class beat.ytdl.PreviewState
 ---@field input string
 ---@field token number
----@field handle threading.Handle?
+---@field started boolean
 ---@field loading boolean
 ---@field error string?
 ---@field playlist beat.ytdl.Playlist?
@@ -132,21 +147,16 @@ local searchRules = require("beat-ytdl.search")
 ---@field path string
 ---@field state "loading"|"done"|"failed"
 
----@class beat.ytdl.TaggedTrack
----@field path string
----@field changes treble.TagChanges
----@field title string?
----@field artist string?
----@field trackId number?
-
 ---@class beat.ytdl.DownloadStatus
 ---@field id number
 ---@field kind "video"|"playlist"
 ---@field input string
 ---@field videoId string?
 ---@field playlist boolean
+---@field skipped number
+---@field resumed boolean?
 ---@field container "webm"|"m4a"
----@field status "queued"|"starting"|"downloading"|"adding"|"tagging"|"done"|"error"|"cancelled"|"cancelling"
+---@field status "queued"|"starting"|"downloading"|"adding"|"done"|"error"|"cancelled"|"cancelling"
 ---@field statusText string
 ---@field label string
 ---@field detail string?
@@ -159,7 +169,6 @@ local searchRules = require("beat-ytdl.search")
 ---@field trackCount number?
 ---@field trackTitle string?
 ---@field tracks beat.ytdl.DownloadedTrack[]?
----@field taggedTracks beat.ytdl.TaggedTrack[]?
 ---@field path string?
 ---@field dir string
 ---@field cacheDir string
@@ -172,25 +181,28 @@ local searchRules = require("beat-ytdl.search")
 ---@field total number?
 ---@field cancelRequested boolean
 ---@field final boolean
----@field metadataSent boolean
 ---@field closed boolean
 ---@field trackId number?
 ---@field albumId number?
 ---@field albumTitle string?
 ---@field albumArtist string?
----@field tagChanges treble.TagChanges?
 ---@field cancelMessage beat.ytdl.CancelMessage
 ---@field dismissMessage beat.ytdl.DismissMessage
+---@field downloadAgainMessage beat.ytdl.DownloadAgainMessage
 ---@field events threading.Channel
 ---@field cancel threading.Channel
 ---@field eventAddress string
 ---@field cancelAddress string
----@field handle threading.Handle?
+---@field handle threading.PoolHandle?
 
 -- Jobs whose worker was still alive when the service shut down. Their channels must outlive the
 -- worker's attach, so they are kept until the process ends rather than finalized by the collector.
 ---@type beat.ytdl.DownloadStatus[]
 local abandonedJobs = {}
+
+-- Cancel channels for searches that were still running at shutdown, kept for the same reason.
+---@type threading.Channel[]
+local abandonedChannels = {}
 
 ---@class beat.ytdl.DownloadsService: beat.ServiceInstance
 ---@field app beat.App
@@ -203,16 +215,20 @@ local abandonedJobs = {}
 ---@field nextId number
 ---@field running beat.ytdl.DownloadStatus?
 ---@field dirty boolean
+---@field queueSaved string?
+---@field pendingResume boolean
 ---@field cacheDir string
 ---@field thumbDir string
 ---@field search beat.ytdl.SearchState
 ---@field preview beat.ytdl.PreviewState?
 ---@field previewToken number
----@field retired threading.Handle[]
+---@field previewHandle threading.PoolHandle?
+---@field previewJobToken number?
+---@field pools table<string, threading.Pool>
 ---@field thumbs table<string, beat.ytdl.ThumbEntry>
 ---@field thumbQueue { key: string, url: string, path: string }[]
 ---@field thumbInflight { key: string, url: string, path: string }[]?
----@field thumbHandle threading.Handle?
+---@field thumbHandle threading.PoolHandle?
 local Service = {}
 Service.__index = Service
 
@@ -235,7 +251,6 @@ local STATUS_TEXT = {
 	starting = "Starting…",
 	downloading = "Downloading",
 	adding = "Adding to library…",
-	tagging = "Writing tags…",
 	done = "Done",
 	cancelled = "Cancelled",
 	cancelling = "Cancelling…",
@@ -277,6 +292,12 @@ local function isDismiss(message)
 end
 
 ---@param message beat.AnyMessage
+---@return message is beat.ytdl.DownloadAgainMessage
+local function isDownloadAgain(message)
+	return message.type == "ytdl:downloadAgain"
+end
+
+---@param message beat.AnyMessage
 ---@return message is beat.ytdl.ClearMessage
 local function isClear(message)
 	return message.type == "ytdl:clear"
@@ -311,13 +332,15 @@ local function setStatus(job, status)
 	end
 end
 
+---@param self beat.ytdl.DownloadsService
 ---@param job beat.ytdl.DownloadStatus
 ---@param message string
-local function fail(job, message)
+local function fail(self, job, message)
 	job.error = message
 	job.detail = message
 	job.final = true
 	setStatus(job, "error")
+	self:saveQueue()
 end
 
 ---@param job beat.ytdl.DownloadStatus
@@ -339,6 +362,307 @@ local function closeChannels(job)
 	job.cancel:close()
 end
 
+local QUEUE_FILE = "queue.tsv"
+local QUEUE_HEADER = "ytdl-queue-1"
+
+---@param value string
+---@return string
+local function escapeQueueValue(value)
+	return (value:gsub("\\", "\\\\"):gsub("\t", "\\t"):gsub("\n", "\\n"):gsub("\r", "\\r"))
+end
+
+---@param value string
+---@return string
+local function unescapeQueueValue(value)
+	return (value:gsub("\\(.)", function(char)
+		if char == "t" then return "\t" end
+		if char == "n" then return "\n" end
+		if char == "r" then return "\r" end
+		if char == "\\" then return "\\" end
+		return char
+	end))
+end
+
+---@param value unknown
+---@return string
+local function queueText(value)
+	if value == nil then return "-" end
+	return "=" .. escapeQueueValue(tostring(value))
+end
+
+---@param field string?
+---@return string?
+local function readQueueText(field)
+	if field == nil or field == "-" then return nil end
+	if field:sub(1, 1) == "=" then field = field:sub(2) end
+	return unescapeQueueValue(field)
+end
+
+---@param value unknown
+---@return string
+local function queueNumber(value)
+	if type(value) ~= "number" then return "-" end
+	return tostring(value)
+end
+
+---@param field string?
+---@return number?
+local function readQueueNumber(field)
+	if field == nil or field == "-" then return nil end
+	return tonumber(field)
+end
+
+---@param value unknown
+---@return string
+local function queueBool(value)
+	return value == true and "1" or "0"
+end
+
+---@param field string?
+---@return boolean
+local function readQueueBool(field)
+	return field == "1"
+end
+
+---@param line string
+---@return string[]
+local function splitQueueFields(line)
+	local fields = {}
+	local at = 1
+	while true do
+		local tab = line:find("\t", at, true)
+		if tab == nil then
+			fields[#fields + 1] = line:sub(at)
+			return fields
+		end
+		fields[#fields + 1] = line:sub(at, tab - 1)
+		at = tab + 1
+	end
+end
+
+---@param job beat.ytdl.DownloadStatus
+---@return string
+local function encodeQueueJob(job)
+	local playlist = job.playlistInfo
+	local fields = {
+		queueNumber(job.id),
+		queueText(job.kind),
+		queueText(job.input),
+		queueText(job.videoId),
+		queueBool(job.playlist),
+		queueText(job.container),
+		queueText(job.dir),
+		queueText(job.subfolder),
+		queueBool(job.coverWrite),
+		queueBool(job.cropCover),
+		queueNumber(job.trackCount),
+		queueText(job.label),
+		queueText(job.title),
+		queueText(job.artist),
+		queueText(job.author),
+		queueText(playlist ~= nil and playlist.id or nil),
+		queueText(playlist ~= nil and playlist.title or nil),
+		queueText(playlist ~= nil and playlist.channel or nil),
+		queueText(playlist ~= nil and playlist.thumbnail or nil),
+		queueNumber(job.items ~= nil and #job.items or 0)
+	}
+	if job.items ~= nil then
+		for _, item in ipairs(job.items) do
+			fields[#fields + 1] = queueText(item.id)
+			fields[#fields + 1] = queueText(item.title)
+			fields[#fields + 1] = queueText(item.channel)
+			fields[#fields + 1] = queueNumber(item.duration)
+			fields[#fields + 1] = queueNumber(item.index)
+		end
+	end
+	return table.concat(fields, "\t")
+end
+
+---@param line string
+---@param cacheDir string
+---@return beat.ytdl.DownloadStatus?
+local function decodeQueueJob(line, cacheDir)
+	local fields = splitQueueFields(line)
+	local at = 0
+	---@return string?
+	local function take()
+		at = at + 1
+		return fields[at]
+	end
+	local id = readQueueNumber(take())
+	if id == nil then return nil end
+	local kind = readQueueText(take())
+	local input = readQueueText(take())
+	if input == nil or input == "" then return nil end
+	local videoId = readQueueText(take())
+	local playlistFlag = readQueueBool(take())
+	local containerText = readQueueText(take())
+	---@type "webm"|"m4a"
+	local container = containerText == "m4a" and "m4a" or "webm"
+	local dir = readQueueText(take())
+	if dir == nil or dir == "" then return nil end
+	local subfolder = readQueueText(take())
+	local coverWrite = readQueueBool(take())
+	local cropCover = readQueueBool(take())
+	local trackCount = readQueueNumber(take())
+	local label = readQueueText(take())
+	local title = readQueueText(take())
+	local artist = readQueueText(take())
+	local author = readQueueText(take())
+	local playlistId = readQueueText(take())
+	local playlistTitle = readQueueText(take())
+	local playlistChannel = readQueueText(take())
+	local playlistThumbnail = readQueueText(take())
+	---@type beat.ytdl.PlaylistInfo?
+	local playlistInfo = nil
+	if playlistFlag or playlistId ~= nil or playlistTitle ~= nil or playlistChannel ~= nil or playlistThumbnail ~= nil then
+		playlistInfo = {
+			id = playlistId or "",
+			title = playlistTitle or "",
+			channel = playlistChannel,
+			thumbnail = playlistThumbnail
+		}
+	end
+	local itemCount = readQueueNumber(take()) or 0
+	---@type beat.ytdl.PlaylistItem[]?
+	local items = nil
+	if itemCount > 0 then
+		items = {}
+		for number = 1, itemCount do
+			local itemId = readQueueText(take())
+			if itemId == nil or itemId == "" then return nil end
+			items[number] = {
+				id = itemId,
+				title = readQueueText(take()) or "",
+				channel = readQueueText(take()),
+				duration = readQueueNumber(take()),
+				index = readQueueNumber(take()) or number
+			}
+		end
+	end
+
+	local events = threading.channel()
+	local cancel = threading.channel()
+	---@type beat.ytdl.CancelMessage
+	local cancelMessage = { type = "ytdl:cancel", custom = true, id = id }
+	---@type beat.ytdl.DismissMessage
+	local dismissMessage = { type = "ytdl:dismiss", custom = true, id = id }
+	---@type beat.ytdl.DownloadAgainMessage
+	local downloadAgainMessage = { type = "ytdl:downloadAgain", custom = true, id = id }
+	---@type beat.ytdl.DownloadStatus
+	local job = {
+		id = id,
+		kind = kind == "playlist" and "playlist" or "video",
+		input = input,
+		videoId = videoId,
+		playlist = playlistFlag or kind == "playlist",
+		skipped = 0,
+		resumed = true,
+		container = container,
+		status = "queued",
+		statusText = "Resumed",
+		label = label ~= nil and label ~= "" and label or input,
+		title = title,
+		artist = artist,
+		author = author,
+		detail = FORMAT_NAMES[container],
+		received = 0,
+		total = nil,
+		cancelRequested = false,
+		final = false,
+		closed = false,
+		dir = dir,
+		subfolder = subfolder or "",
+		cacheDir = cacheDir,
+		coverWrite = coverWrite,
+		cropCover = cropCover,
+		playlistInfo = playlistInfo,
+		items = items,
+		trackCount = trackCount,
+		cancelMessage = cancelMessage,
+		dismissMessage = dismissMessage,
+		downloadAgainMessage = downloadAgainMessage,
+		events = events,
+		cancel = cancel,
+		eventAddress = events:address(),
+		cancelAddress = cancel:address()
+	}
+	return job
+end
+
+---@param job beat.ytdl.DownloadStatus
+---@return boolean
+local function unfinishedJob(job)
+	if job.cancelRequested then return false end
+	local status = job.status
+	return status == "queued" or status == "starting" or status == "downloading" or status == "adding"
+end
+
+---@param job beat.ytdl.DownloadStatus
+---@return string
+local function jobAlbumFolder(job)
+	if job.kind == "playlist" or job.playlist == true then
+		local playlist = job.playlistInfo
+		local folder = naming.playlistFolder(playlist and playlist.title, playlist and playlist.id)
+		return path.join(job.dir, folder)
+	end
+	return job.dir
+end
+
+---@param folder string
+local function removeFolderTemps(folder)
+	if type(folder) ~= "string" or folder == "" then return end
+	local okDir, isDir = pcall(fs.isdir, folder)
+	if not okDir or not isDir then return end
+	local iter = fs.readdir(folder)
+	if iter == nil then return end
+	while true do
+		local entry = iter()
+		if entry == nil then break end
+		local name = entry.name
+		if type(name) == "string" and name:sub(1, 1) == "." then
+			local temp = name:find(".part", 1, true) ~= nil or name:find(".treble-write", 1, true) ~= nil
+			if temp then pcall(fs.delete, path.join(folder, name)) end
+		end
+	end
+end
+
+---@param self beat.ytdl.DownloadsService
+---@return boolean
+local function restoreQueue(self)
+	local file = path.join(self.cacheDir, QUEUE_FILE)
+	local text = fs.read(file)
+	if type(text) ~= "string" then return false end
+	self.queueSaved = text
+	local restored = false
+	for line in text:gmatch("[^\r\n]+") do
+		if line ~= QUEUE_HEADER then
+			local ok, job = pcall(decodeQueueJob, line, self.cacheDir)
+			if ok and job ~= nil then
+				self.jobs[#self.jobs + 1] = job
+				if job.id >= self.nextId then self.nextId = job.id + 1 end
+				removeFolderTemps(jobAlbumFolder(job))
+				restored = true
+			end
+		end
+	end
+	return restored
+end
+
+---@param self beat.ytdl.DownloadsService
+function Service:saveQueue()
+	local lines = { QUEUE_HEADER }
+	for _, job in ipairs(self.jobs) do
+		if unfinishedJob(job) then lines[#lines + 1] = encodeQueueJob(job) end
+	end
+	local content = table.concat(lines, "\n") .. "\n"
+	if content == self.queueSaved then return end
+	local file = path.join(self.cacheDir, QUEUE_FILE)
+	pcall(fs.mkdirAll, self.cacheDir)
+	local called, written = pcall(fs.write, file, content)
+	if called and written ~= false then self.queueSaved = content end
+end
+
 ---@param library beat.Library
 ---@param wanted string
 ---@return beat.Track?
@@ -352,52 +676,68 @@ local function findTrack(library, wanted)
 	return nil
 end
 
----@param changes treble.TagChanges?
----@param track beat.Track
----@return boolean
-local function tagsApplied(changes, track)
-	if changes == nil then return true end
-	if type(changes.title) == "string" and track.title ~= changes.title then return false end
-	if type(changes.artist) == "string" and track.artist ~= changes.artist then return false end
-	if type(changes.album) == "string" and track.album ~= changes.album then return false end
-	if type(changes.albumArtist) == "string" and track.albumArtist ~= changes.albumArtist then return false end
-	if type(changes.track) == "number" and track.number ~= changes.track then return false end
-	return true
+-- Each worker kind keeps one persistent Lua state (a pool of one): the bundle, its native
+-- libraries and the JIT traces are loaded once and the state stays alive between jobs, so a state
+-- that finishes a job never unloads a library another state is still using. Ranking (search) runs
+-- on one worker at a time; a newer query cancels the old ranking and waits for that worker to
+-- finish before it starts.
+---@param bundleFile string
+---@return fun(job: beat.ytdl.WorkerJob): ...
+local function makeRunner(bundleFile)
+	local loaded = false
+	return function(job)
+		if not loaded then
+			rawset(_G, "LDE_PRELOAD_ONLY", true)
+			local ok, err = pcall(dofile, bundleFile)
+			rawset(_G, "LDE_PRELOAD_ONLY", nil)
+			if not ok then return nil, tostring(err) end
+			loaded = true
+		end
+		local worker = require("beat-ytdl.worker")
+		return worker.run(job)
+	end
 end
 
 ---@param self beat.ytdl.DownloadsService
----@param job table
----@return threading.Handle?
+---@param kind "search"|"preview"|"thumbnails"|"download"
+---@return threading.Pool?
 ---@return string?
-local function spawnThread(self, job)
+local function ensurePool(self, kind)
+	local pool = self.pools[kind]
+	if pool ~= nil then return pool end
 	local bundleFile = self.bundleFile
 	if bundleFile == nil or bundleFile == "" then return nil, "The plugin was not loaded from a bundle file" end
-	local ok, result = pcall(threading.spawn, function()
-		rawset(_G, "LDE_PRELOAD_ONLY", true)
-		local loaded, err = pcall(dofile, bundleFile)
-		rawset(_G, "LDE_PRELOAD_ONLY", nil)
-		if not loaded then return nil, tostring(err) end
-		local worker = require("beat-ytdl.worker")
-		return worker.run(job)
-	end)
-	if ok then return result end
-	return nil, tostring(result)
+	local ok, created = pcall(threading.pool, 1, makeRunner(bundleFile))
+	if not ok then return nil, tostring(created) end
+	self.pools[kind] = created
+	return created
 end
 
---- Starts one download thread. The closure can only close over `job` (a plain table string.buffer
---- can copy), and the worker has to load the bundle itself: plugin bundles are only in the main
---- state's package.preload, not in a fresh thread's.
----@param job beat.ytdl.DownloadStatus
----@param bundleFile string
----@return threading.Handle?
+---@param self beat.ytdl.DownloadsService
+---@param kind "search"|"preview"|"thumbnails"|"download"
+---@param job table
+---@return threading.PoolHandle?
 ---@return string?
-local function spawnJob(job, bundleFile)
+local function runPooled(self, kind, job)
+	local pool, err = ensurePool(self, kind)
+	if pool == nil then return nil, err end
+	local ok, handle = pcall(pool.run, pool, job)
+	if not ok then return nil, tostring(handle) end
+	if handle == nil then return nil, "the worker is busy" end
+	return handle
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+local function startJob(self, job)
+	setStatus(job, "starting")
 	---@type beat.ytdl.WorkerJob
 	local threadJob = {
 		op = "download",
 		id = job.id,
 		kind = job.kind,
 		input = job.input,
+		videoId = job.videoId,
 		playlist = job.playlist,
 		playlistInfo = job.playlistInfo,
 		items = job.items,
@@ -411,29 +751,9 @@ local function spawnJob(job, bundleFile)
 		eventsAddress = job.eventAddress,
 		cancelAddress = job.cancelAddress
 	}
-	local ok, result = pcall(threading.spawn, function()
-		rawset(_G, "LDE_PRELOAD_ONLY", true)
-		local loaded, err = pcall(dofile, bundleFile)
-		rawset(_G, "LDE_PRELOAD_ONLY", nil)
-		if not loaded then return nil, tostring(err) end
-		local worker = require("beat-ytdl.worker")
-		return worker.run(threadJob)
-	end)
-	if ok then return result end
-	return nil, tostring(result)
-end
-
----@param self beat.ytdl.DownloadsService
----@param job beat.ytdl.DownloadStatus
-local function startJob(self, job)
-	setStatus(job, "starting")
-	local spawned, spawnErr
-	local ok, err = pcall(function()
-		spawned, spawnErr = spawnJob(job, assert(self.bundleFile))
-	end)
-	if not ok then spawnErr = tostring(err) end
+	local spawned, spawnErr = runPooled(self, "download", threadJob)
 	if spawned == nil then
-		fail(job, spawnErr or "could not start the download thread")
+		fail(self, job, spawnErr or "could not start the download thread")
 		closeChannels(job)
 		return
 	end
@@ -461,6 +781,8 @@ function Downloads.new(deps)
 		nextId = 1,
 		running = nil,
 		dirty = false,
+		queueSaved = nil,
+		pendingResume = false,
 		cacheDir = path.join(paths.directory(), "ytdl-cache"),
 		thumbDir = path.join(path.join(paths.directory(), "ytdl-cache"), "thumbs"),
 		search = {
@@ -479,30 +801,17 @@ function Downloads.new(deps)
 		},
 		preview = nil,
 		previewToken = 0,
-		retired = {},
+		previewHandle = nil,
+		previewJobToken = 0,
+		pools = {},
 		thumbs = {},
 		thumbQueue = {},
 		thumbInflight = nil,
 		thumbHandle = nil
 	}, Service)
+	if restoreQueue(self) then self.pendingResume = true end
 	Downloads.instance = self
 	return self
-end
-
----@param handle threading.Handle
-function Service:retire(handle)
-	self.retired[#self.retired + 1] = handle
-end
-
-function Service:reapRetired()
-	local retired = self.retired
-	for at = #retired, 1, -1 do
-		local handle = retired[at]
-		if handle ~= nil and handle:done() then
-			pcall(handle.join, handle)
-			table.remove(retired, at)
-		end
-	end
 end
 
 ---@param key string
@@ -539,6 +848,34 @@ function Service:thumbnailPath(key)
 	return nil
 end
 
+---@param self beat.ytdl.DownloadsService
+---@param req beat.ytdl.SearchRequest
+local function startSearchJob(self, req)
+	local s = self.search
+	local clean = searchRules.cleanQuery(req.query)
+	local workerQuery = req.kind == "playlist" and searchRules.albumQuery(req.query) or clean
+	local cancel = threading.channel()
+	local handle, err = runPooled(self, "search", {
+		op = "search",
+		query = workerQuery,
+		kind = req.kind,
+		limit = SEARCH_LIMIT,
+		continuation = req.continuation,
+		cacheDir = self.cacheDir,
+		cancelAddress = cancel:address()
+	})
+	if handle == nil then
+		cancel:close()
+		s.loading = false
+		s.error = err or "Could not start the search"
+		self.dirty = true
+		return
+	end
+	s.handle = handle
+	s.cancel = cancel
+	s.jobToken = req.token
+end
+
 ---@param query string
 ---@param kind "video"|"playlist"
 ---@param continuation string?
@@ -547,65 +884,77 @@ function Service:beginSearch(query, kind, continuation, append)
 	local s = self.search
 	local clean = searchRules.cleanQuery(query)
 	s.token = s.token + 1
-	if s.handle ~= nil then
-		self:retire(s.handle)
-		s.handle = nil
-	end
 	s.kind = kind
 	s.requestQuery = query
 	s.append = append == true
-	s.loading = clean ~= ""
 	s.error = nil
 	if not append then
 		s.items = {}
 		s.continuation = nil
 	end
 	self.dirty = true
-	if clean == "" then return end
-
-	local workerQuery = kind == "playlist" and searchRules.albumQuery(query) or clean
-	local handle, err = spawnThread(self, {
-		op = "search",
-		query = workerQuery,
+	if clean == "" then
+		s.loading = false
+		s.queuedJob = nil
+		if s.cancel ~= nil then s.cancel:push(true) end
+		return
+	end
+	---@type beat.ytdl.SearchRequest
+	local req = {
+		query = query,
 		kind = kind,
-		limit = SEARCH_LIMIT,
 		continuation = continuation,
+		append = append == true,
+		token = s.token
+	}
+	s.loading = true
+	if s.handle ~= nil then
+		-- One ranking worker at a time: cancel the running one and start the latest query as
+		-- soon as it has unwound, discarding the old answer.
+		s.queuedJob = req
+		if s.cancel ~= nil then s.cancel:push(true) end
+	else
+		startSearchJob(self, req)
+	end
+end
+
+---@param self beat.ytdl.DownloadsService
+local function startPreview(self)
+	local preview = self.preview
+	if preview == nil or preview.started or self.previewHandle ~= nil then return end
+	preview.started = true
+	local handle, err = runPooled(self, "preview", {
+		op = "playlist",
+		input = preview.input,
 		cacheDir = self.cacheDir
 	})
 	if handle == nil then
-		s.loading = false
-		s.error = err or "Could not start the search"
+		preview.loading = false
+		preview.error = err or "Could not load the playlist"
 		self.dirty = true
 		return
 	end
-	s.handle = handle
+	self.previewHandle = handle
+	self.previewJobToken = preview.token
 end
 
 ---@param input string
 function Service:openPlaylist(input)
 	local text = meta.trim(input)
-	local previous = self.preview
-	if previous ~= nil and previous.handle ~= nil then self:retire(previous.handle) end
 	self.previewToken = self.previewToken + 1
 	---@type beat.ytdl.PreviewState
 	local preview = {
 		input = text,
 		token = self.previewToken,
-		handle = nil,
+		started = false,
 		loading = true,
 		error = nil,
 		playlist = nil,
 		selected = {}
 	}
 	self.preview = preview
-	local handle, err = spawnThread(self, { op = "playlist", input = text, cacheDir = self.cacheDir })
-	if handle == nil then
-		preview.loading = false
-		preview.error = err or "Could not load the playlist"
-	else
-		preview.handle = handle
-	end
 	self.dirty = true
+	if self.previewHandle == nil then startPreview(self) end
 end
 
 ---@param job beat.ytdl.DownloadStatus
@@ -620,7 +969,6 @@ function Service:handleEvent(job, event)
 		if type(event.path) == "string" then job.path = event.path end
 		if type(event.dir) == "string" then job.dir = event.dir end
 		if event.playlist == true then job.playlist = true end
-		if type(event.changes) == "table" then job.tagChanges = event.changes end
 		local container = event.container
 		if container == "webm" then
 			job.container = "webm"
@@ -646,6 +994,7 @@ function Service:handleEvent(job, event)
 		if job.trackTitle ~= nil and job.trackTitle ~= "" then
 			prefix = (prefix ~= "" and (prefix .. " · ") or "") .. job.trackTitle
 		end
+		if event.skipped == true then prefix = prefix .. " · already in your library" end
 		job.detail = prefix
 		if not job.cancelRequested then setStatus(job, "downloading") end
 		return true
@@ -675,7 +1024,7 @@ function Service:handleEvent(job, event)
 		if type(event.author) == "string" then job.author = event.author end
 		if type(event.videoTitle) == "string" then job.videoTitle = event.videoTitle end
 		if event.playlist == true then job.playlist = true end
-		if type(event.changes) == "table" then job.tagChanges = event.changes end
+		if type(event.skippedCount) == "number" then job.skipped = event.skippedCount end
 		if type(event.tracks) == "table" then
 			job.tracks = event.tracks
 			job.trackCount = #event.tracks
@@ -699,13 +1048,14 @@ function Service:handleEvent(job, event)
 		self.emit({ type = "libraryAddFolder", path = job.dir })
 		return true
 	elseif event.kind == "error" then
-		fail(job, type(event.message) == "string" and event.message or "The download failed")
+		fail(self, job, type(event.message) == "string" and event.message or "The download failed")
 		return true
 	elseif event.kind == "cancelled" then
 		job.detail = "Cancelled"
 		job.final = true
 		job.cancelRequested = false
 		setStatus(job, "cancelled")
+		self:saveQueue()
 		return true
 	end
 	return false
@@ -728,22 +1078,9 @@ function Service:drain(job)
 end
 
 ---@param job beat.ytdl.DownloadStatus
----@return treble.TagChanges
-function Service:tagChanges(job)
-	local values = self.settings:plugin("ytdl")
-	---@type treble.TagChanges
-	local changes = {}
-	if job.title ~= nil and job.title ~= "" then changes.title = job.title end
-	if job.artist ~= nil and job.artist ~= "" then changes.artist = job.artist end
-	local album = naming.album(values.subfolder, job.author)
-	if album ~= "" then changes.album = album end
-	return changes
-end
-
----@param job beat.ytdl.DownloadStatus
 ---@param library beat.Library
 ---@param track beat.Track?
-local function finishJob(job, library, track)
+function Service:finishJob(job, library, track)
 	if track ~= nil then
 		job.trackId = track.id
 		local album = library:album(track.albumId)
@@ -756,6 +1093,9 @@ local function finishJob(job, library, track)
 	if job.playlist then
 		local count = job.tracks ~= nil and #job.tracks or (job.trackCount or 0)
 		local text = tostring(count) .. (count == 1 and " track" or " tracks")
+		if job.skipped ~= nil and job.skipped > 0 then
+			text = text .. ", " .. tostring(job.skipped) .. " already in your library"
+		end
 		if job.artist ~= nil and job.artist ~= "" then text = job.artist .. " · " .. text end
 		job.detail = text
 	else
@@ -763,6 +1103,14 @@ local function finishJob(job, library, track)
 	end
 	job.final = true
 	setStatus(job, "done")
+	self.dirty = true
+	self:saveQueue()
+	if job.playlist and job.albumId ~= nil then
+		local values = self.settings:plugin("ytdl")
+		if values.autoMatch ~= false and self.app.registry:hasPlugin("musicbrainz") then
+			self:emitMatch(job.albumId, true)
+		end
+	end
 end
 
 ---@param albumId number
@@ -777,44 +1125,17 @@ function Service:emitMatch(albumId, auto)
 	})
 end
 
----@param job beat.ytdl.DownloadStatus
----@param library beat.Library
-function Service:finishTagged(job, library)
-	local track = nil
-	if job.playlist then
-		local entries = job.taggedTracks or {}
-		for _, entry in ipairs(entries) do
-			local found = findTrack(library, entry.path)
-			if found ~= nil then
-				track = found
-				break
-			end
-		end
-	else
-		local jobPath = job.path
-		if jobPath ~= nil then track = findTrack(library, jobPath) end
-	end
-	finishJob(job, library, track)
-	if job.playlist and job.albumId ~= nil then
-		local values = self.settings:plugin("ytdl")
-		if values.autoMatch ~= false and self.app.registry:hasPlugin("musicbrainz") then
-			self:emitMatch(job.albumId, true)
-		end
-	end
-	self.dirty = true
-end
-
---- The scanner finished adding a folder: attach the finished downloads that are now in the library
--- and ask for their tags. Called from the plugin's `libraryChanged` listener.
+--- The scanner finished adding a folder: attach the finished downloads that are now in the library.
+-- The worker wrote every tag before each file got its final name, so the scan already grouped
+-- the album and this only checks the files arrived and runs the MusicBrainz match. Called from
+-- the plugin's `libraryChanged` listener.
 function Service:libraryChanged()
 	local library = self.library.current
 	if library == nil then return end
-	local hasMetadata = self.app.registry:hasPlugin("metadata")
 	for _, job in ipairs(self.jobs) do
-		if job.status == "adding" and not job.metadataSent then
+		if job.status == "adding" then
 			if job.playlist then
 				local downloads = job.tracks or {}
-				local pending = {}
 				local missing = nil
 				local firstTrack = nil
 				for _, item in ipairs(downloads) do
@@ -824,114 +1145,30 @@ function Service:libraryChanged()
 						break
 					end
 					if firstTrack == nil then firstTrack = track end
-					pending[#pending + 1] = {
-						path = item.path,
-						changes = item.changes,
-						title = item.title,
-						artist = item.artist,
-						trackId = track.id
-					}
 				end
 				if missing ~= nil then
 					local ext = path.extension(missing)
-					fail(job, "The downloaded file is not a format the library can read (" .. tostring(ext) .. ")")
-				elseif #pending == 0 then
-					fail(job, "The playlist downloaded no tracks")
+					fail(self, job, "The downloaded file is not a format the library can read (" .. tostring(ext) .. ")")
+				elseif #downloads == 0 then
+					fail(self, job, "The playlist downloaded no tracks")
 				else
-					job.taggedTracks = pending
-					job.metadataSent = true
-					local anyChanges = false
-					for _, entry in ipairs(pending) do
-						if entry.changes ~= nil and next(entry.changes) ~= nil then
-							anyChanges = true
-							break
-						end
-					end
-					if not anyChanges or not hasMetadata then
-						finishJob(job, library, firstTrack)
-						if job.playlist and job.albumId ~= nil then
-							local values = self.settings:plugin("ytdl")
-							if values.autoMatch ~= false and self.app.registry:hasPlugin("musicbrainz") then
-								self:emitMatch(job.albumId, true)
-							end
-						end
-					else
-						setStatus(job, "tagging")
-						for _, entry in ipairs(pending) do
-							if entry.changes ~= nil and next(entry.changes) ~= nil then
-								self.emit({
-									type = "writeMetadata",
-									trackIds = { entry.trackId },
-									changes = entry.changes
-								})
-							end
-						end
-					end
+					self:finishJob(job, library, firstTrack)
 				end
 			else
 				local jobPath = job.path
 				if jobPath ~= nil then
 					local track = findTrack(library, jobPath)
 					if track ~= nil then
-						job.trackId = track.id
-						local changes = job.tagChanges or self:tagChanges(job)
-						job.tagChanges = changes
-						if next(changes) == nil or not hasMetadata then
-							finishJob(job, library, track)
-						else
-							job.metadataSent = true
-							setStatus(job, "tagging")
-							self.emit({ type = "writeMetadata", trackIds = { track.id }, changes = changes })
-						end
+						self:finishJob(job, library, track)
 					else
 						local ext = path.extension(jobPath)
-						fail(job, "The downloaded file is not a format the library can read (" .. tostring(ext) .. ")")
+						fail(self, job, "The downloaded file is not a format the library can read (" .. tostring(ext) .. ")")
 					end
 				end
 			end
 			self.dirty = true
 		end
 	end
-end
-
----@return boolean changed
-function Service:pollTagging()
-	local library = self.library.current
-	if library == nil then return false end
-	local changed = false
-	for _, job in ipairs(self.jobs) do
-		if job.status == "tagging" then
-			if job.playlist then
-				local entries = job.taggedTracks or {}
-				local allDone = true
-				for _, entry in ipairs(entries) do
-					local track = findTrack(library, entry.path)
-					if track ~= nil and tagsApplied(entry.changes, track) then
-						entry.trackId = track.id
-					else
-						allDone = false
-					end
-				end
-				if allDone and #entries > 0 then
-					self:finishTagged(job, library)
-					changed = true
-				end
-			else
-				local jobPath = job.path
-				if jobPath ~= nil then
-					-- The metadata service rewrites the file and replaces the library track, so the
-					-- id found before writing is no longer the one in the library; look it up by path.
-					local track = findTrack(library, jobPath)
-					if track ~= nil and tagsApplied(job.tagChanges, track) then
-						job.trackId = track.id
-						self:finishTagged(job, library)
-						changed = true
-					end
-				end
-			end
-		end
-	end
-	return changed
 end
 
 ---@param input string
@@ -973,6 +1210,8 @@ function Service:enqueue(input, formatValue)
 		local cancelMessage = { type = "ytdl:cancel", custom = true, id = id }
 		---@type beat.ytdl.DismissMessage
 		local dismissMessage = { type = "ytdl:dismiss", custom = true, id = id }
+		---@type beat.ytdl.DownloadAgainMessage
+		local downloadAgainMessage = { type = "ytdl:downloadAgain", custom = true, id = id }
 		---@type beat.ytdl.DownloadStatus
 		local job = {
 			id = id,
@@ -980,6 +1219,7 @@ function Service:enqueue(input, formatValue)
 			input = link.input,
 			videoId = link.id,
 			playlist = false,
+			skipped = 0,
 			container = container,
 			status = "queued",
 			statusText = "Queued",
@@ -989,7 +1229,6 @@ function Service:enqueue(input, formatValue)
 			total = nil,
 			cancelRequested = false,
 			final = false,
-			metadataSent = false,
 			closed = false,
 			dir = dir,
 			subfolder = subfolder,
@@ -998,6 +1237,7 @@ function Service:enqueue(input, formatValue)
 			cropCover = cropCover,
 			cancelMessage = cancelMessage,
 			dismissMessage = dismissMessage,
+			downloadAgainMessage = downloadAgainMessage,
 			events = events,
 			cancel = cancel,
 			eventAddress = events:address(),
@@ -1006,6 +1246,7 @@ function Service:enqueue(input, formatValue)
 		self.jobs[#self.jobs + 1] = job
 	end
 	self.dirty = true
+	self:saveQueue()
 	self:startNextQueued()
 end
 
@@ -1061,6 +1302,8 @@ function Service:downloadPlaylist(formatValue)
 	local cancelMessage = { type = "ytdl:cancel", custom = true, id = id }
 	---@type beat.ytdl.DismissMessage
 	local dismissMessage = { type = "ytdl:dismiss", custom = true, id = id }
+	---@type beat.ytdl.DownloadAgainMessage
+	local downloadAgainMessage = { type = "ytdl:downloadAgain", custom = true, id = id }
 	---@type beat.ytdl.PlaylistInfo
 	local playlistInfo = {
 		id = playlist.id,
@@ -1075,6 +1318,7 @@ function Service:downloadPlaylist(formatValue)
 		input = playlist.id ~= "" and playlist.id or preview.input,
 		videoId = playlist.id,
 		playlist = true,
+		skipped = 0,
 		playlistInfo = playlistInfo,
 		items = items,
 		trackCount = #allItems > 0 and #allItems or #items,
@@ -1090,7 +1334,6 @@ function Service:downloadPlaylist(formatValue)
 		total = nil,
 		cancelRequested = false,
 		final = false,
-		metadataSent = false,
 		closed = false,
 		dir = dir,
 		subfolder = subfolder,
@@ -1099,6 +1342,7 @@ function Service:downloadPlaylist(formatValue)
 		cropCover = cropCover,
 		cancelMessage = cancelMessage,
 		dismissMessage = dismissMessage,
+		downloadAgainMessage = downloadAgainMessage,
 		events = events,
 		cancel = cancel,
 		eventAddress = events:address(),
@@ -1106,7 +1350,66 @@ function Service:downloadPlaylist(formatValue)
 	}
 	self.jobs[#self.jobs + 1] = job
 	self.dirty = true
+	self:saveQueue()
 	self:startNextQueued()
+end
+
+--- Whether a finished album has something to repair: a failed or cancelled run, or a finished
+--- run whose files are no longer all on disk (so Download again only replaces those).
+---@param job beat.ytdl.DownloadStatus
+---@return boolean
+function Service:canDownloadAgain(job)
+	if job.kind ~= "playlist" and job.playlist ~= true then return false end
+	if job.status == "error" or job.status == "cancelled" then return #(job.items or {}) > 0 end
+	if job.status ~= "done" then return false end
+	local tracks = job.tracks
+	if type(tracks) ~= "table" or #tracks == 0 then return false end
+	for _, track in ipairs(tracks) do
+		local file = type(track) == "table" and track.path or nil
+		if type(file) == "string" and not fs.exists(file) then return true end
+	end
+	return false
+end
+
+--- Queues a finished card's job again with fresh channels: the worker skips the video ids still
+--- on disk and only downloads the missing or failed ones.
+---@param id number
+function Service:downloadAgain(id)
+	for _, job in ipairs(self.jobs) do
+		if job.id == id then
+			if job.status ~= "done" and job.status ~= "error" and job.status ~= "cancelled" then return end
+			closeChannels(job)
+			local events = threading.channel()
+			local cancel = threading.channel()
+			job.events = events
+			job.cancel = cancel
+			job.eventAddress = events:address()
+			job.cancelAddress = cancel:address()
+			job.closed = false
+			job.final = false
+			job.cancelRequested = false
+			job.tracks = nil
+			job.skipped = 0
+			job.resumed = false
+			job.error = nil
+			job.path = nil
+			job.trackId = nil
+			job.albumId = nil
+			job.albumTitle = nil
+			job.albumArtist = nil
+			job.received = 0
+			job.total = nil
+			job.trackIndex = nil
+			job.trackTitle = nil
+			job.detail = FORMAT_NAMES[job.container]
+			job.status = "queued"
+			job.statusText = "Queued"
+			self.dirty = true
+			self:saveQueue()
+			self:startNextQueued()
+			return
+		end
+	end
 end
 
 function Service:startNextQueued()
@@ -1128,6 +1431,7 @@ function Service:cancelJob(id)
 				setStatus(job, "cancelled")
 				closeChannels(job)
 				self.dirty = true
+				self:saveQueue()
 				return
 			elseif job.status == "starting" or job.status == "downloading" then
 				job.cancelRequested = true
@@ -1135,6 +1439,7 @@ function Service:cancelJob(id)
 				setStatus(job, "cancelling")
 				job.cancel:push(true)
 				self.dirty = true
+				self:saveQueue()
 				return
 			end
 		end
@@ -1189,7 +1494,11 @@ function Service:step(now)
 		if wait == nil or delay < wait then wait = delay end
 	end
 
-	self:reapRetired()
+	if self.pendingResume then
+		self.pendingResume = false
+		self:startNextQueued()
+		changed = true
+	end
 
 	-- Search: a debounced live search, the latest search thread, and thumbnails for its results.
 	local search = self.search
@@ -1210,44 +1519,60 @@ function Service:step(now)
 		local handle = search.handle
 		if handle:done() then
 			search.handle = nil
+			local jobToken = search.jobToken
+			local cancel = search.cancel
+			search.cancel = nil
 			local ok, result, err = pcall(handle.join, handle)
-			search.loading = false
-			search.append = false
-			if not ok then
-				search.error = tostring(result)
-			elseif result == nil then
-				search.error = type(err) == "string" and err or "The search failed"
-			else
-				search.error = nil
-				local resultTable = result
-				local items = type(resultTable) == "table" and type(resultTable.items) == "table" and resultTable.items or {}
-				if search.append then
-					local seen = {}
-					for _, item in ipairs(search.items) do
-						if type(item) == "table" and item.id ~= nil then
-							seen[tostring(item.kind) .. ":" .. tostring(item.id)] = true
-						end
-					end
-					for _, item in ipairs(items) do
-						if type(item) == "table" and item.id ~= nil then
-							local key = tostring(item.kind) .. ":" .. tostring(item.id)
-							if not seen[key] then
-								seen[key] = true
-								search.items[#search.items + 1] = item
+			if cancel ~= nil then cancel:close() end
+			local queued = search.queuedJob
+			search.queuedJob = nil
+			if queued ~= nil then
+				startSearchJob(self, queued)
+				changed = true
+				self.dirty = true
+			elseif jobToken == search.token and search.loading then
+				search.loading = false
+				search.append = false
+				if not ok then
+					search.error = tostring(result)
+				elseif result == nil then
+					search.error = type(err) == "string" and err or "The search failed"
+				else
+					search.error = nil
+					local resultTable = result
+					local items = type(resultTable) == "table" and type(resultTable.items) == "table" and resultTable.items or {}
+					if search.append then
+						local seen = {}
+						for _, item in ipairs(search.items) do
+							if type(item) == "table" and item.id ~= nil then
+								seen[tostring(item.kind) .. ":" .. tostring(item.id)] = true
 							end
 						end
+						for _, item in ipairs(items) do
+							if type(item) == "table" and item.id ~= nil then
+								local key = tostring(item.kind) .. ":" .. tostring(item.id)
+								if not seen[key] then
+									seen[key] = true
+									search.items[#search.items + 1] = item
+								end
+							end
+						end
+					else
+						search.items = items
 					end
-				else
-					search.items = items
+					if search.kind == "playlist" then
+						search.items = searchRules.rankItems(search.items, search.requestQuery or search.query, search.kind)
+					end
+					search.continuation = type(resultTable) == "table" and type(resultTable.continuation) == "string" and resultTable.continuation or nil
+					self:requestSearchThumbnails(search.items)
 				end
-				if search.kind == "playlist" then
-					search.items = searchRules.rankItems(search.items, search.requestQuery or search.query, search.kind)
-				end
-				search.continuation = type(resultTable) == "table" and type(resultTable.continuation) == "string" and resultTable.continuation or nil
-				self:requestSearchThumbnails(search.items)
+				changed = true
+				self.dirty = true
+			else
+				-- Superseded or cleared while running: drop the answer.
+				changed = true
+				self.dirty = true
 			end
-			changed = true
-			self.dirty = true
 		else
 			soon(0.05)
 		end
@@ -1255,37 +1580,47 @@ function Service:step(now)
 
 	-- Playlist preview: the latest open-playlist lookup.
 	local preview = self.preview
-	if preview ~= nil and preview.handle ~= nil then
-		local handle = preview.handle
+	if self.previewHandle ~= nil then
+		local handle = self.previewHandle
 		if handle:done() then
-			preview.handle = nil
+			self.previewHandle = nil
+			local jobToken = self.previewJobToken
 			local ok, result, err = pcall(handle.join, handle)
-			preview.loading = false
-			if not ok then
-				preview.error = tostring(result)
-			elseif result == nil then
-				preview.error = type(err) == "string" and err or "Could not load the playlist"
+			if preview ~= nil and jobToken == preview.token then
+				preview.loading = false
+				if not ok then
+					preview.error = tostring(result)
+				elseif result == nil then
+					preview.error = type(err) == "string" and err or "Could not load the playlist"
+				else
+					local playlist = result
+					preview.playlist = playlist
+					preview.error = nil
+					preview.selected = {}
+					local items = type(playlist.items) == "table" and playlist.items or {}
+					for at = 1, #items do preview.selected[at] = true end
+					if type(playlist.thumbnail) == "string" and playlist.thumbnail ~= "" then
+						self:requestThumbnail(tostring(playlist.id or "playlist"), playlist.thumbnail)
+					end
+					for _, item in ipairs(items) do
+						local id = type(item.id) == "string" and item.id or ""
+						local thumb = id ~= "" and meta.videoThumbnail(id) or nil
+						if thumb ~= nil then self:requestThumbnail(id, thumb) end
+					end
+				end
+				changed = true
+				self.dirty = true
 			else
-				local playlist = result
-				preview.playlist = playlist
-				preview.error = nil
-				preview.selected = {}
-				local items = type(playlist.items) == "table" and playlist.items or {}
-				for at = 1, #items do preview.selected[at] = true end
-				if type(playlist.thumbnail) == "string" and playlist.thumbnail ~= "" then
-					self:requestThumbnail(tostring(playlist.id or "playlist"), playlist.thumbnail)
-				end
-				for _, item in ipairs(items) do
-					local id = type(item.id) == "string" and item.id or ""
-					local thumb = id ~= "" and meta.videoThumbnail(id) or nil
-					if thumb ~= nil then self:requestThumbnail(id, thumb) end
-				end
+				changed = true
+				self.dirty = true
 			end
-			changed = true
-			self.dirty = true
 		else
 			soon(0.05)
 		end
+	end
+	if preview ~= nil and not preview.started then
+		startPreview(self)
+		if self.previewHandle ~= nil then soon(0.05) end
 	end
 
 	-- Thumbnails: one worker downloads a batch of small JPEGs into the cache folder.
@@ -1323,7 +1658,7 @@ function Service:step(now)
 			batch[at] = self.thumbQueue[at]
 		end
 		for _ = 1, count do table.remove(self.thumbQueue, 1) end
-		local handle, err = spawnThread(self, {
+		local handle, err = runPooled(self, "thumbnails", {
 			op = "thumbnails",
 			thumbnails = batch,
 			cacheDir = self.cacheDir
@@ -1354,13 +1689,13 @@ function Service:step(now)
 			if self:drain(running) then changed = true end
 			if not running.final then
 				if not joined then
-					fail(running, tostring(result))
+					fail(self, running, tostring(result))
 				elseif type(workerErr) == "string" and workerErr ~= "" then
-					fail(running, workerErr)
+					fail(self, running, workerErr)
 				elseif type(result) == "string" and result ~= "" then
-					fail(running, result)
+					fail(self, running, result)
 				else
-					fail(running, "The download ended without a result")
+					fail(self, running, "The download ended without a result")
 				end
 				changed = true
 			end
@@ -1373,7 +1708,6 @@ function Service:step(now)
 		self:startNextQueued()
 	end
 
-	if self:pollTagging() then changed = true end
 	if self.dirty then
 		changed = true
 		self.dirty = false
@@ -1382,14 +1716,14 @@ function Service:step(now)
 	local active = self.running ~= nil
 	if not active then
 		for _, job in ipairs(self.jobs) do
-			if job.status == "queued" or job.status == "adding" or job.status == "tagging" then
+			if job.status == "queued" or job.status == "adding" then
 				active = true
 				break
 			end
 		end
 	end
-	if search.loading or search.pending or search.handle ~= nil then active = true end
-	if preview ~= nil and (preview.loading or preview.handle ~= nil) then active = true end
+	if search.loading or search.pending or search.handle ~= nil or search.queuedJob ~= nil then active = true end
+	if preview ~= nil and (preview.loading or self.previewHandle ~= nil) then active = true end
 	if self.thumbHandle ~= nil or #self.thumbQueue > 0 then active = true end
 	if active then soon(0.05) end
 	if wait == nil then return changed or nil, false end
@@ -1399,6 +1733,7 @@ end
 --- Cancels and lets go of every thread without waiting for a stalled network transfer: the
 -- process may be closing and a 60-second curl timeout is not something shutdown can wait out.
 function Service:shutdown()
+	local busy = false
 	for _, job in ipairs(self.jobs) do
 		if job.status == "queued" then
 			job.detail = "Cancelled"
@@ -1414,38 +1749,59 @@ function Service:shutdown()
 			if handle:done() then
 				pcall(handle.join, handle)
 			else
-				pcall(handle.detach, handle)
 				live = true
+				busy = true
 			end
 		end
 		if live then
-			-- A detached worker may not have attached its channel references yet; closing the
-			-- creator's side now would free them under it. Keep the job (and its channels) for the
-			-- rest of the process, as a detached job is kept; the worker closes its own references.
+			-- The worker may not have attached its channel references yet; closing the creator's
+			-- side now would free them under it. Keep the job (and its channels) for the rest of
+			-- the process, as before; the worker closes its own references.
 			abandonedJobs[#abandonedJobs + 1] = job
 		else
 			closeChannels(job)
 		end
 	end
-	for _, handle in ipairs(self.retired) do
-		if handle:done() then pcall(handle.join, handle) else pcall(handle.detach, handle) end
+	local search = self.search
+	search.queuedJob = nil
+	if search.handle ~= nil then
+		local handle = search.handle
+		search.handle = nil
+		if search.cancel ~= nil then search.cancel:push(true) end
+		if handle:done() then
+			pcall(handle.join, handle)
+			if search.cancel ~= nil then search.cancel:close() end
+		else
+			busy = true
+			if search.cancel ~= nil then abandonedChannels[#abandonedChannels + 1] = search.cancel end
+		end
+		search.cancel = nil
 	end
-	self.retired = {}
-	if self.search.handle ~= nil then
-		local handle = self.search.handle
-		self.search.handle = nil
-		if handle:done() then pcall(handle.join, handle) else pcall(handle.detach, handle) end
-	end
-	if self.preview ~= nil and self.preview.handle ~= nil then
-		local handle = self.preview.handle
-		self.preview.handle = nil
-		if handle:done() then pcall(handle.join, handle) else pcall(handle.detach, handle) end
+	if self.previewHandle ~= nil then
+		local handle = self.previewHandle
+		self.previewHandle = nil
+		if handle:done() then
+			pcall(handle.join, handle)
+		else
+			busy = true
+		end
 	end
 	if self.thumbHandle ~= nil then
 		local handle = self.thumbHandle
 		self.thumbHandle = nil
-		if handle:done() then pcall(handle.join, handle) else pcall(handle.detach, handle) end
+		if handle:done() then
+			pcall(handle.join, handle)
+		else
+			busy = true
+		end
 	end
+	-- Persistent worker states stay alive together: closing one while another job still runs
+	-- could unload a library that job uses. When every worker is idle they all close cleanly;
+	-- when one is still in a transfer the process ends with them, as before.
+	if not busy then
+		for _, pool in pairs(self.pools) do pcall(pool.close, pool) end
+	end
+	self.pools = {}
 	self.running = nil
 	self.jobs = {}
 	self.dirty = true
@@ -1471,11 +1827,9 @@ local function onQuery(self, message)
 	if meta.trim(value) == "" or url.isLink(value) then
 		s.pending = false
 		s.token = s.token + 1
-		if s.handle ~= nil then
-			self:retire(s.handle)
-			s.handle = nil
-		end
 		s.loading = false
+		s.queuedJob = nil
+		if s.cancel ~= nil then s.cancel:push(true) end
 		s.items = {}
 		s.continuation = nil
 	else
@@ -1497,11 +1851,9 @@ local function onSearch(self, message)
 	s.pendingAt = nil
 	if meta.trim(query) == "" or url.isLink(query) then
 		s.token = s.token + 1
-		if s.handle ~= nil then
-			self:retire(s.handle)
-			s.handle = nil
-		end
 		s.loading = false
+		s.queuedJob = nil
+		if s.cancel ~= nil then s.cancel:push(true) end
 		s.items = {}
 		s.continuation = nil
 		self.dirty = true
@@ -1530,9 +1882,12 @@ local function onKind(self, message)
 	s.pending = false
 	s.pendingAt = nil
 	if meta.trim(s.query) == "" or url.isLink(s.query) then
+		s.token = s.token + 1
 		s.items = {}
 		s.continuation = nil
 		s.loading = false
+		s.queuedJob = nil
+		if s.cancel ~= nil then s.cancel:push(true) end
 		self.dirty = true
 		return
 	end
@@ -1550,11 +1905,6 @@ end
 ---@param message beat.AnyMessage
 local function onClosePlaylist(self, message)
 	if message.type ~= "ytdl:closePlaylist" then return end
-	local preview = self.preview
-	if preview ~= nil and preview.handle ~= nil then
-		self:retire(preview.handle)
-		preview.handle = nil
-	end
 	self.preview = nil
 	self.dirty = true
 end
@@ -1611,6 +1961,12 @@ end
 
 ---@param self beat.ytdl.DownloadsService
 ---@param message beat.AnyMessage
+local function onDownloadAgain(self, message)
+	if isDownloadAgain(message) then self:downloadAgain(message.id) end
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param message beat.AnyMessage
 local function onClear(self, message)
 	if isClear(message) then self:clearFinished() end
 end
@@ -1635,6 +1991,7 @@ Downloads.on = {
 	["ytdl:enqueue"] = onEnqueue,
 	["ytdl:cancel"] = onCancel,
 	["ytdl:dismiss"] = onDismiss,
+	["ytdl:downloadAgain"] = onDownloadAgain,
 	["ytdl:clear"] = onClear,
 	["ytdl:matchAlbum"] = onMatchAlbum
 }

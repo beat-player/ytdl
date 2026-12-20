@@ -49,7 +49,7 @@ test.it("maps a YouTube music upload from its music metadata", function()
 	test.equal(changes.cover, nil)
 end)
 
-test.it("splits a plain Artist - Title and falls back to the upload date and subfolder", function()
+test.it("splits a plain Artist - Title and gives a single its cleaned title as the album", function()
 	local info = video({ title = "Daft Punk - Around the World", channel = "Daft Punk", author = "Daft Punk" })
 	local artist, title = meta.artistTitle(info)
 	test.equal(artist, "Daft Punk")
@@ -58,7 +58,7 @@ test.it("splits a plain Artist - Title and falls back to the upload date and sub
 	local changes = meta.changes(info, { subfolder = "YouTube", cover = "/cache/covers/id.jpg" })
 	test.equal(changes.title, "Around the World")
 	test.equal(changes.artist, "Daft Punk")
-	test.equal(changes.album, "YouTube")
+	test.equal(changes.album, "Around the World")
 	test.equal(changes.albumArtist, "Daft Punk")
 	test.equal(changes.date, "2005-04-24")
 	test.equal(changes.comment, "https://www.youtube.com/watch?v=jNQXAC9IVRw\nThe first video on YouTube.")
@@ -71,7 +71,7 @@ test.it("falls back to the channel when the title has no artist split", function
 	test.equal(artist, "jawed")
 	test.equal(title, "Me at the zoo")
 	local changes = meta.changes(info, { subfolder = "" })
-	test.equal(changes.album, "jawed")
+	test.equal(changes.album, "Me at the zoo")
 	test.equal(changes.albumArtist, "jawed")
 end)
 
@@ -85,6 +85,27 @@ test.it("strips YouTube promotional suffixes and a featured tail from plain titl
 
 	local _, rules = meta.artistTitle(video({ title = "Doja Cat - Rules (Official Video)", channel = "Doja Cat" }))
 	test.equal(rules, "Rules")
+end)
+
+test.it("cleans the JVKE single title and tags it as its own album", function()
+	local info = video({
+		title = "JVKE - this is what falling in love feels like (Official Video)",
+		channel = "JVKE"
+	})
+	local artist, title = meta.artistTitle(info)
+	test.equal(artist, "JVKE")
+	test.equal(title, "this is what falling in love feels like")
+	local changes = meta.changes(info, { subfolder = "YouTube" })
+	test.equal(changes.album, "this is what falling in love feels like")
+	test.equal(changes.albumArtist, "JVKE")
+end)
+
+test.it("strips video and lyric decorations but keeps feature and remix tags", function()
+	local _, title = meta.artistTitle(video({
+		title = "Artist - Song (feat. Guest) [Official Audio] (Remix) (Lyrics)",
+		channel = "Artist"
+	}))
+	test.equal(title, "Song (feat. Guest) (Remix)")
 end)
 
 test.it("keeps one playlist album artist across tracks", function()
@@ -166,4 +187,16 @@ end)
 test.it("builds a YouTube thumbnail url from a video id", function()
 	test.equal(meta.videoThumbnail("vid00000001"), "https://i.ytimg.com/vi/vid00000001/mqdefault.jpg")
 	test.equal(meta.videoThumbnail(""), nil)
+end)
+
+test.it("reads the video id back from the comment's link", function()
+	test.equal(
+		meta.videoIdFromComment("https://www.youtube.com/watch?v=vid00000001\nSome description"),
+		"vid00000001"
+	)
+	test.equal(meta.videoIdFromComment("https://youtu.be/vid00000002"), "vid00000002")
+	test.equal(meta.videoIdFromComment("https://www.youtube.com/shorts/vid00000003"), "vid00000003")
+	test.equal(meta.videoIdFromComment("https://www.youtube.com/embed/vid00000004"), "vid00000004")
+	test.equal(meta.videoIdFromComment("no link here\nMore text"), nil)
+	test.equal(meta.videoIdFromComment(nil), nil)
 end)

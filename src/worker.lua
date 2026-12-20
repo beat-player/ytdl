@@ -75,6 +75,14 @@ local worker = {}
 ---@field mkdirAll fun(dir: string): unknown
 ---@field exists fun(p: string): boolean
 ---@field delete fun(p: string): unknown
+---@field move fun(from: string, to: string): boolean?, string?
+---@field read (fun(p: string): string?)? # Optional so the minimal test file systems need not keep contents
+---@field write (fun(p: string, content: string): unknown)?
+
+---@class beat.ytdl.WorkerHooks
+---@field readTags (fun(file: string): string?)? # Reads a file's video id; tests fake treble
+---@field writeTags (fun(file: string, changes: treble.TagChanges): boolean?, string?)? # Writes tags; tests fake treble
+---@field afterDownload (fun(file: string, id: string?): unknown)? # Test seam to stop a worker abruptly
 
 ---@class beat.ytdl.WorkerEvent
 ---@field kind "started"|"track"|"progress"|"done"|"error"|"cancelled"
@@ -95,6 +103,8 @@ local worker = {}
 ---@field dir string?
 ---@field index number?
 ---@field count number?
+---@field skipped boolean?
+---@field skippedCount number?
 ---@field tracks beat.ytdl.DownloadedTrack[]?
 
 ---@class beat.ytdl.DownloadedTrack
@@ -103,7 +113,8 @@ local worker = {}
 ---@field index number
 ---@field title string
 ---@field artist string
----@field changes treble.TagChanges
+---@field changes treble.TagChanges?
+---@field skipped boolean?
 
 ---@class beat.ytdl.WorkerJob
 ---@field id number
@@ -111,6 +122,7 @@ local worker = {}
 ---@field input string
 ---@field kind string? # "video" or "playlist" for a download
 ---@field playlist boolean?
+---@field videoId string?
 ---@field container "webm"|"m4a"
 ---@field dir string
 ---@field cacheDir string
@@ -175,13 +187,190 @@ local function cacheCover(job, yt, downloader, fs, id, url)
 	return coverPath
 end
 
+local INDEX_FILE = "downloads.idx"
+
+---@param text string
+---@return string
+local function escapeField(text)
+	return (text:gsub("\\", "\\\\"):gsub("\t", "\\t"):gsub("\n", "\\n"):gsub("\r", "\\r"))
+end
+
+---@param text string
+---@return string
+local function unescapeField(text)
+	return (text:gsub("\\(.)", function(char)
+		if char == "t" then return "\t" end
+		if char == "n" then return "\n" end
+		if char == "r" then return "\r" end
+		if char == "\\" then return "\\" end
+		return char
+	end))
+end
+
+---@class beat.ytdl.DownloadIndex
+---@field file string?
+---@field entries table<string, string>
+---@field fs beat.ytdl.FsModule
+
+--- The small index of video ids already written into the music folder, kept in the cache folder.
+--- A track downloaded before this index existed is still recognised by the URL in its comment.
+---@param job beat.ytdl.WorkerJob
+---@param fs beat.ytdl.FsModule
+---@return beat.ytdl.DownloadIndex
+local function openIndex(job, fs)
+	local file = nil
+	if type(job.cacheDir) == "string" and job.cacheDir ~= "" then
+		file = path.join(job.cacheDir, INDEX_FILE)
+	end
+	---@type table<string, string>
+	local entries = {}
+	if file ~= nil and type(fs.read) == "function" then
+		local text = fs.read(file)
+		if type(text) == "string" then
+			for line in text:gmatch("[^\r\n]+") do
+				local id, stored = line:match("^([^\t]+)\t(.+)$")
+				if id ~= nil and id ~= "" then entries[id] = unescapeField(stored) end
+			end
+		end
+	end
+	return { file = file, entries = entries, fs = fs }
+end
+
+---@param index beat.ytdl.DownloadIndex
+local function saveIndex(index)
+	if index.file == nil or type(index.fs.write) ~= "function" then return end
+	local lines = {}
+	for id, stored in pairs(index.entries) do
+		lines[#lines + 1] = id .. "\t" .. escapeField(stored)
+	end
+	table.sort(lines)
+	local content = #lines > 0 and table.concat(lines, "\n") .. "\n" or ""
+	local dir = path.dirname(index.file)
+	if type(index.fs.mkdirAll) == "function" and dir ~= nil and dir ~= "" then
+		pcall(index.fs.mkdirAll, dir)
+	end
+	pcall(index.fs.write, index.file, content)
+end
+
+---@param index beat.ytdl.DownloadIndex
+---@param id string?
+---@param file string?
+local function rememberFile(index, id, file)
+	if type(id) ~= "string" or id == "" then return end
+	if type(file) ~= "string" or file == "" then return end
+	if index.entries[id] == file then return end
+	index.entries[id] = file
+	saveIndex(index)
+end
+
+---@param index beat.ytdl.DownloadIndex
+---@param id string?
+---@return string?
+local function indexedFile(index, id)
+	if type(id) ~= "string" or id == "" then return nil end
+	local file = index.entries[id]
+	if type(file) ~= "string" or file == "" then return nil end
+	if not index.fs.exists(file) then
+		index.entries[id] = nil
+		return nil
+	end
+	return file
+end
+
+--- The video id in a file's comment tag, read by treble unless a test supplies its own reader.
+---@param file string
+---@param hooks beat.ytdl.WorkerHooks?
+---@return string?
+local function fileVideoId(file, hooks)
+	if hooks ~= nil and type(hooks.readTags) == "function" then return hooks.readTags(file) end
+	local loaded, audio = pcall(require, "treble.audio")
+	if not loaded or type(audio) ~= "table" or type(audio.inspect) ~= "function" then return nil end
+	local inspected, info = pcall(audio.inspect, file)
+	if not inspected or type(info) ~= "table" then return nil end
+	local tags = info.tags
+	if type(tags) ~= "table" then return nil end
+	return meta.videoIdFromComment(tags.comment)
+end
+
+--- Writes every tag and the embedded cover into a downloaded temp file before it gets its final
+--- name. Tests supply `hooks.writeTags`; the real worker uses treble on the download state.
+---@param file string
+---@param changes treble.TagChanges
+---@param hooks beat.ytdl.WorkerHooks?
+---@return boolean ok
+---@return string? err
+local function writeFileTags(file, changes, hooks)
+	if hooks ~= nil and type(hooks.writeTags) == "function" then
+		local called, written, err = pcall(hooks.writeTags, file, changes)
+		if not called then return false, tostring(written) end
+		if written == false or written == nil then return false, tostring(err or "could not write the tags") end
+		return true, nil
+	end
+	local loaded, audio = pcall(require, "treble.audio")
+	if not loaded or type(audio) ~= "table" or type(audio.writeTags) ~= "function" then
+		return false, "tag writing is unavailable"
+	end
+	local called, written, err = pcall(audio.writeTags, file, changes)
+	if not called then return false, tostring(written) end
+	if written == false or written == nil then return false, tostring(err or "could not write the tags") end
+	return true, nil
+end
+
+---@param fs beat.ytdl.FsModule
+---@param from string
+---@param to string
+---@return boolean ok
+---@return string? err
+local function moveFile(fs, from, to)
+	local called, moved, err = pcall(fs.move, from, to)
+	if not called then return false, tostring(moved) end
+	if moved == false or moved == nil then return false, tostring(err or "could not move the download into place") end
+	return true, nil
+end
+
+--- Deletes the hidden download, remux and tag-write temp files for one target path.
+---@param fs beat.ytdl.FsModule
+---@param finalPath string
+---@param container "webm"|"m4a"
+local function discardTemps(fs, finalPath, container)
+	local tempPath = naming.partialPath(finalPath)
+	local rawExt = container == "m4a" and ".m4a" or ".webm"
+	pcall(fs.delete, tempPath)
+	pcall(fs.delete, naming.partialPath(tempPath))
+	pcall(fs.delete, naming.rawDownloadPath(tempPath, rawExt))
+	pcall(fs.delete, naming.tagWritePath(tempPath))
+end
+
+--- Picks the path for a video in a folder the way a fresh download names it, but returns an
+--- existing file whose comment carries the same video id as already downloaded rather than
+--- choosing the next numbered name. A different video with the same title still gets its own
+--- `(2)` or later name.
+---@param dir string
+---@param stem string
+---@param ext string
+---@param id string
+---@param fs beat.ytdl.FsModule
+---@param hooks beat.ytdl.WorkerHooks?
+---@return string path
+---@return boolean found # True when the file is already this video's download
+local function targetPath(dir, stem, ext, id, fs, hooks)
+	for number = 1, 1000 do
+		local candidate = path.join(dir, naming.nameAt(stem, ext, id, number))
+		if not fs.exists(candidate) then return candidate, false end
+		if fileVideoId(candidate, hooks) == id then return candidate, true end
+		if number == 1000 then return candidate, false end
+	end
+	return path.join(dir, naming.nameAt(stem, ext, id, 1000)), false
+end
+
 ---@param job beat.ytdl.WorkerJob
 ---@param send fun(event: beat.ytdl.WorkerEvent): unknown
 ---@param cancelled fun(): boolean
 ---@param yt beat.ytdl.YtModule
 ---@param downloader beat.ytdl.Downloader
 ---@param fs beat.ytdl.FsModule
-local function performVideo(job, send, cancelled, yt, downloader, fs)
+---@param hooks beat.ytdl.WorkerHooks?
+local function performVideo(job, send, cancelled, yt, downloader, fs, hooks)
 	if cancelled() then
 		send({ kind = "cancelled", id = job.id })
 		return
@@ -190,6 +379,45 @@ local function performVideo(job, send, cancelled, yt, downloader, fs)
 	local info, infoErr = downloader:info(job.input)
 	if info == nil then
 		send({ kind = "error", id = job.id, message = infoErr or "could not read the video's info" })
+		return
+	end
+	if cancelled() then
+		send({ kind = "cancelled", id = job.id })
+		return
+	end
+
+	local videoTitle = info.title or ""
+	local artist, title = meta.artistTitle(info)
+	local container = naming.container(job.container)
+	local ext = naming.extension(container)
+	local index = openIndex(job, fs)
+	---@param existingPath string
+	local function skip(existingPath)
+		rememberFile(index, info.id, existingPath)
+		-- The file is already complete; a skipped track never gets its tags rewritten.
+		send({
+			kind = "done",
+			id = job.id,
+			title = title,
+			artist = artist,
+			author = info.author,
+			channel = info.channel,
+			videoTitle = videoTitle,
+			videoId = info.id,
+			path = existingPath,
+			container = container,
+			skippedCount = 1
+		})
+	end
+
+	local indexed = indexedFile(index, info.id)
+	if indexed ~= nil then
+		skip(indexed)
+		return
+	end
+	local outPath, alreadyThere = targetPath(job.dir, naming.fileName(artist, title, info.id), ext, info.id, fs, hooks)
+	if alreadyThere then
+		skip(outPath)
 		return
 	end
 
@@ -202,21 +430,11 @@ local function performVideo(job, send, cancelled, yt, downloader, fs)
 		})
 		return
 	end
-
 	if cancelled() then
 		send({ kind = "cancelled", id = job.id })
 		return
 	end
-
-	local videoTitle = info.title or ""
-	local artist, title = meta.artistTitle(info)
-	local container = naming.container(format.container)
-	local ext = naming.extension(container)
 	fs.mkdirAll(job.dir)
-	local fileName = naming.availableName(artist, title, info.id, ext, function(candidate)
-		return fs.exists(path.join(job.dir, candidate))
-	end)
-	local outPath = path.join(job.dir, fileName)
 
 	local changes = meta.changes(info, { subfolder = job.subfolder })
 	if job.coverWrite then
@@ -238,6 +456,7 @@ local function performVideo(job, send, cancelled, yt, downloader, fs)
 		changes = changes
 	})
 
+	local tempPath = naming.partialPath(outPath)
 	local CANCELLED = {}
 	---@param received number
 	---@param total number?
@@ -246,10 +465,10 @@ local function performVideo(job, send, cancelled, yt, downloader, fs)
 		send({ kind = "progress", id = job.id, received = received, total = total })
 	end
 
-	local ok, downloadOk, downloadErr = pcall(downloader.download, downloader, format, outPath, onProgress)
+	local ok, downloadOk, downloadErr = pcall(downloader.download, downloader, format, tempPath, onProgress)
 	if not ok then
 		collectgarbage("collect")
-		fs.delete(naming.partialPath(outPath))
+		discardTemps(fs, outPath, container)
 		if downloadOk == CANCELLED then
 			send({ kind = "cancelled", id = job.id })
 		else
@@ -258,18 +477,33 @@ local function performVideo(job, send, cancelled, yt, downloader, fs)
 		return
 	end
 	if not downloadOk then
-		fs.delete(naming.partialPath(outPath))
+		discardTemps(fs, outPath, container)
 		send({ kind = "error", id = job.id, message = downloadErr or "the download failed" })
 		return
 	end
+	if hooks ~= nil and type(hooks.afterDownload) == "function" then hooks.afterDownload(tempPath, info.id) end
 
 	if cancelled() then
 		collectgarbage("collect")
-		fs.delete(outPath)
+		discardTemps(fs, outPath, container)
 		send({ kind = "cancelled", id = job.id })
 		return
 	end
 
+	local tagged, tagErr = writeFileTags(tempPath, changes, hooks)
+	if not tagged then
+		discardTemps(fs, outPath, container)
+		send({ kind = "error", id = job.id, message = tagErr or "could not write the tags" })
+		return
+	end
+	local moved, moveErr = moveFile(fs, tempPath, outPath)
+	if not moved then
+		discardTemps(fs, outPath, container)
+		send({ kind = "error", id = job.id, message = moveErr or "could not finish the download" })
+		return
+	end
+
+	rememberFile(index, info.id, outPath)
 	send({
 		kind = "done",
 		id = job.id,
@@ -291,7 +525,8 @@ end
 ---@param yt beat.ytdl.YtModule
 ---@param downloader beat.ytdl.Downloader
 ---@param fs beat.ytdl.FsModule
-local function performPlaylist(job, send, cancelled, yt, downloader, fs)
+---@param hooks beat.ytdl.WorkerHooks?
+local function performPlaylist(job, send, cancelled, yt, downloader, fs, hooks)
 	---@type beat.ytdl.Playlist|beat.ytdl.PlaylistInfo?
 	local playlist = job.playlistInfo
 	local items = job.items
@@ -333,15 +568,14 @@ local function performPlaylist(job, send, cancelled, yt, downloader, fs)
 		trackCount = total > 0 and total or #items
 	end
 
-	local created = {}
+	local index = openIndex(job, fs)
+	local skipped = 0
 	local stopped = false
-	local function cleanup()
-		for _, createdPath in ipairs(created) do pcall(fs.delete, createdPath) end
-	end
+	-- Completed tracks stay on disk when a later one fails or the job is cancelled, so trying
+	-- again only fetches what is missing or failed; the index makes those existing are skipped.
 	---@param message string
 	local function fail(message)
 		stopped = true
-		cleanup()
 		send({ kind = "error", id = job.id, message = message })
 	end
 
@@ -361,93 +595,168 @@ local function performPlaylist(job, send, cancelled, yt, downloader, fs)
 	---@type beat.ytdl.DownloadedTrack[]
 	local tracks = {}
 	for at, item in ipairs(items) do
-		local index = type(item.index) == "number" and item.index or at
+		local trackNumber = type(item.index) == "number" and item.index or at
 		if cancelled() then
-			cleanup()
 			send({ kind = "cancelled", id = job.id })
 			return
 		end
 
-		local info, infoErr = downloader:info(item.id)
-		if info == nil then
-			fail("Track " .. tostring(index) .. ": " .. (infoErr or "could not read the track"))
-			return
-		end
-		local format = yt.bestAudio(info, job.container)
-		if format == nil then
-			fail("Track " .. tostring(index) .. ": no " .. job.container .. " audio stream is available")
-			return
-		end
-
-		local artist, title = meta.artistTitle(info)
-		if title == "" then title = meta.trim(info.title or "") end
-		local fileName = naming.availableTrackName(index, title, info.id, ext, function(candidate)
-			return fs.exists(path.join(playlistDir, candidate))
-		end)
-		local outPath = path.join(playlistDir, fileName)
-
-		local changes = meta.changes(info, {
-			subfolder = job.subfolder,
-			playlist = playlist,
-			index = index,
-			trackCount = trackCount
-		})
-		if job.coverWrite then
-			local coverPath = cacheCover(job, yt, downloader, fs, info.id, info.thumbnail or meta.videoThumbnail(info.id))
-			if coverPath ~= nil then changes.cover = coverPath end
-		end
-
-		send({
-			kind = "track",
-			id = job.id,
-			index = index,
-			count = trackCount,
-			title = title,
-			artist = artist
-		})
-
-		local CANCELLED = {}
-		---@param received number
-		---@param total number?
-		local function onProgress(received, total)
-			if cancelled() then error(CANCELLED, 0) end
-			send({ kind = "progress", id = job.id, received = received, total = total })
-		end
-
-		local ok, downloadOk, downloadErr = pcall(downloader.download, downloader, format, outPath, onProgress)
-		if not ok then
-			collectgarbage("collect")
-			fs.delete(naming.partialPath(outPath))
-			if downloadOk == CANCELLED then
-				cleanup()
-				send({ kind = "cancelled", id = job.id })
-			else
-				fail("Track " .. tostring(index) .. ": " .. tostring(downloadOk))
+		local existing = indexedFile(index, item.id)
+		if existing ~= nil then
+			local itemTitle = meta.trim(item.title)
+			if itemTitle == "" then itemTitle = tostring(item.id or "") end
+			local itemArtist = meta.trim(item.channel)
+			if itemArtist == "" then itemArtist = meta.trim(playlist.channel) end
+			tracks[#tracks + 1] = {
+				id = item.id,
+				path = existing,
+				index = trackNumber,
+				title = itemTitle,
+				artist = itemArtist,
+				skipped = true
+			}
+			skipped = skipped + 1
+			send({
+				kind = "track",
+				id = job.id,
+				index = trackNumber,
+				count = trackCount,
+				title = itemTitle,
+				artist = itemArtist,
+				skipped = true
+			})
+		else
+			local info, infoErr = downloader:info(item.id)
+			if info == nil then
+				fail("Track " .. tostring(trackNumber) .. ": " .. (infoErr or "could not read the track"))
+				return
 			end
-			return
-		end
-		if not downloadOk then
-			fs.delete(naming.partialPath(outPath))
-			fail("Track " .. tostring(index) .. ": " .. (downloadErr or "the download failed"))
-			return
-		end
-		if cancelled() then
-			collectgarbage("collect")
-			fs.delete(outPath)
-			cleanup()
-			send({ kind = "cancelled", id = job.id })
-			return
-		end
+			if cancelled() then
+				send({ kind = "cancelled", id = job.id })
+				return
+			end
+			local artist, title = meta.artistTitle(info)
+			if title == "" then title = meta.trim(info.title or "") end
+			local outPath, alreadyThere = targetPath(
+				playlistDir,
+				naming.trackFileName(trackNumber, title, info.id),
+				ext,
+				info.id,
+				fs,
+				hooks
+			)
+			if alreadyThere then
+				rememberFile(index, info.id, outPath)
+				tracks[#tracks + 1] = {
+					id = info.id,
+					path = outPath,
+					index = trackNumber,
+					title = title,
+					artist = artist,
+					skipped = true
+				}
+				skipped = skipped + 1
+				send({
+					kind = "track",
+					id = job.id,
+					index = trackNumber,
+					count = trackCount,
+					title = title,
+					artist = artist,
+					skipped = true
+				})
+			else
+				local format = yt.bestAudio(info, job.container)
+				if format == nil then
+					fail("Track " .. tostring(trackNumber) .. ": no " .. job.container .. " audio stream is available")
+					return
+				end
+				local changes = meta.changes(info, {
+					subfolder = job.subfolder,
+					playlist = playlist,
+					index = trackNumber,
+					trackCount = trackCount
+				})
+				if job.coverWrite then
+					local coverPath = cacheCover(
+						job,
+						yt,
+						downloader,
+						fs,
+						info.id,
+						info.thumbnail or meta.videoThumbnail(info.id)
+					)
+					if coverPath ~= nil then changes.cover = coverPath end
+				end
 
-		created[#created + 1] = outPath
-		tracks[#tracks + 1] = {
-			id = info.id,
-			path = outPath,
-			index = index,
-			title = title,
-			artist = artist,
-			changes = changes
-		}
+				send({
+					kind = "track",
+					id = job.id,
+					index = trackNumber,
+					count = trackCount,
+					title = title,
+					artist = artist
+				})
+
+				local CANCELLED = {}
+				---@param received number
+				---@param total number?
+				local function onProgress(received, total)
+					if cancelled() then error(CANCELLED, 0) end
+					send({ kind = "progress", id = job.id, received = received, total = total })
+				end
+
+				local tempPath = naming.partialPath(outPath)
+				local ok, downloadOk, downloadErr = pcall(downloader.download, downloader, format, tempPath, onProgress)
+				if not ok then
+					collectgarbage("collect")
+					discardTemps(fs, outPath, container)
+					if downloadOk == CANCELLED then
+						send({ kind = "cancelled", id = job.id })
+					else
+						fail("Track " .. tostring(trackNumber) .. ": " .. tostring(downloadOk))
+					end
+					return
+				end
+				if not downloadOk then
+					discardTemps(fs, outPath, container)
+					fail("Track " .. tostring(trackNumber) .. ": " .. (downloadErr or "the download failed"))
+					return
+				end
+				if hooks ~= nil and type(hooks.afterDownload) == "function" then
+					hooks.afterDownload(tempPath, info.id)
+				end
+				if cancelled() then
+					collectgarbage("collect")
+					discardTemps(fs, outPath, container)
+					send({ kind = "cancelled", id = job.id })
+					return
+				end
+
+				local tagged, tagErr = writeFileTags(tempPath, changes, hooks)
+				if not tagged then
+					discardTemps(fs, outPath, container)
+					fail("Track " .. tostring(trackNumber) .. ": " .. (tagErr or "could not write the tags"))
+					return
+				end
+				local moved, moveErr = moveFile(fs, tempPath, outPath)
+				if not moved then
+					discardTemps(fs, outPath, container)
+					fail("Track " .. tostring(trackNumber) .. ": " .. (moveErr or "could not finish the download"))
+					return
+				end
+
+				rememberFile(index, info.id, outPath)
+				tracks[#tracks + 1] = {
+					id = info.id,
+					path = outPath,
+					index = trackNumber,
+					title = title,
+					artist = artist,
+					changes = changes
+				}
+			end
+		end
 	end
 
 	if stopped then return end
@@ -462,7 +771,8 @@ local function performPlaylist(job, send, cancelled, yt, downloader, fs)
 		channel = playlist.channel,
 		videoTitle = playlistTitle,
 		container = container,
-		tracks = tracks
+		tracks = tracks,
+		skippedCount = skipped
 	})
 end
 
@@ -474,16 +784,17 @@ end
 ---@param cancelled fun(): boolean
 ---@param yt beat.ytdl.YtModule
 ---@param fs beat.ytdl.FsModule
-function worker.perform(job, send, cancelled, yt, fs)
+---@param hooks beat.ytdl.WorkerHooks?
+function worker.perform(job, send, cancelled, yt, fs, hooks)
 	if cancelled() then
 		send({ kind = "cancelled", id = job.id })
 		return
 	end
 	local downloader = yt.new({ cacheDir = job.cacheDir })
 	if job.kind == "playlist" or job.playlist == true then
-		performPlaylist(job, send, cancelled, yt, downloader, fs)
+		performPlaylist(job, send, cancelled, yt, downloader, fs, hooks)
 	else
-		performVideo(job, send, cancelled, yt, downloader, fs)
+		performVideo(job, send, cancelled, yt, downloader, fs, hooks)
 	end
 	pcall(downloader.close, downloader)
 end
@@ -521,9 +832,12 @@ end
 
 ---@param job beat.ytdl.WorkerJob
 ---@param yt beat.ytdl.YtModule
+---@param cancelled fun(): boolean?
 ---@return beat.ytdl.YtSearchResult?
 ---@return string?
-function worker.performSearch(job, yt)
+function worker.performSearch(job, yt, cancelled)
+	cancelled = cancelled or function() return false end
+	if cancelled() then return nil, "cancelled" end
 	local downloader = yt.new({ cacheDir = job.cacheDir })
 	local search = downloader.search
 	if search == nil then
@@ -551,6 +865,10 @@ function worker.performSearch(job, yt)
 		pcall(downloader.close, downloader)
 		return nil, err or "The search failed"
 	end
+	if cancelled() then
+		pcall(downloader.close, downloader)
+		return nil, "cancelled"
+	end
 	if kind == "playlist" and type(result) == "table" then
 		local out = {}
 		for _, item in ipairs(type(result.items) == "table" and result.items or {}) do
@@ -565,6 +883,10 @@ function worker.performSearch(job, yt)
 		local fetch = downloader.playlist
 		if type(fetch) == "function" then
 			for _, item in ipairs(out) do
+				if cancelled() then
+					pcall(downloader.close, downloader)
+					return nil, "cancelled"
+				end
 				local count = type(item.videoCount) == "number" and item.videoCount or 0
 				if count <= 50 then
 					local okFetch, playlist = pcall(fetch, downloader, item.id)
@@ -673,6 +995,23 @@ local function ytModule()
 end
 
 ---@param job beat.ytdl.WorkerJob
+---@return fun(): boolean cancelled
+---@return threading.Channel? cancel
+local function cancellation(job)
+	if type(job.cancelAddress) ~= "string" then
+		return function() return false end, nil
+	end
+	local threading = require("threading")
+	local cancel = threading.channelFromAddress(job.cancelAddress)
+	local requested = false
+	return function()
+		if requested then return true end
+		if cancel:pop() ~= nil then requested = true end
+		return requested
+	end, cancel
+end
+
+---@param job beat.ytdl.WorkerJob
 function worker.run(job)
 	local op = job.op or "download"
 	if op == "download" then
@@ -680,7 +1019,12 @@ function worker.run(job)
 		return
 	end
 	local yt = ytModule()
-	if op == "search" then return worker.performSearch(job, yt) end
+	if op == "search" then
+		local cancelled, cancel = cancellation(job)
+		local result, err = worker.performSearch(job, yt, cancelled)
+		if cancel ~= nil then cancel:close() end
+		return result, err
+	end
 	if op == "playlist" then return worker.performPlaylistFetch(job, yt) end
 	if op == "thumbnails" then
 		local fs = require("fs")

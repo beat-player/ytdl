@@ -1,6 +1,11 @@
 local test = require("lde-test")
 local worker = require("beat-ytdl.worker")
 
+---@type beat.ytdl.WorkerHooks
+local HOOKS = {
+	writeTags = function() return true end
+}
+
 ---@param job beat.ytdl.WorkerJob
 ---@param yt beat.ytdl.YtModule
 ---@param fs beat.ytdl.FsModule
@@ -13,7 +18,7 @@ local function collect(job, yt, fs)
 	end
 	---@return boolean
 	local function notCancelled() return false end
-	worker.perform(job, send, notCancelled, yt, fs)
+	worker.perform(job, send, notCancelled, yt, fs, HOOKS)
 	return events
 end
 
@@ -32,6 +37,11 @@ local function fakeFs()
 		delete = function(p)
 			deleted[#deleted + 1] = p
 			files[p] = nil
+			return true
+		end,
+		move = function(from, to)
+			files[from] = nil
+			files[to] = true
 			return true
 		end
 	}
@@ -274,7 +284,7 @@ test.it("cancels before starting when the cancel channel already has a request",
 	local events = {}
 	---@param event beat.ytdl.WorkerEvent
 	local function send(event) events[#events + 1] = event end
-	worker.perform(JOB, send, function() return true end, fake.yt, fs.fs)
+	worker.perform(JOB, send, function() return true end, fake.yt, fs.fs, HOOKS)
 	test.equal(created, false)
 	test.equal(#events, 1)
 	test.equal(events[1].kind, "cancelled")
@@ -304,7 +314,7 @@ test.it("cancels mid-download from the progress callback and removes the partial
 	local events = {}
 	---@param event beat.ytdl.WorkerEvent
 	local function send(event) events[#events + 1] = event end
-	worker.perform(JOB, send, function() return cancelled end, fake.yt, fs.fs)
+	worker.perform(JOB, send, function() return cancelled end, fake.yt, fs.fs, HOOKS)
 	local kinds = {}
 	for _, event in ipairs(events) do kinds[#kinds + 1] = event.kind end
 	test.equal(table.concat(kinds, ","), "started,cancelled")

@@ -88,14 +88,23 @@ local TITLE_DECORATIONS = {
 	["official audio"] = true,
 	["official music video"] = true,
 	["official lyric video"] = true,
+	["official lyrics"] = true,
 	["lyric video"] = true,
 	["lyrics"] = true,
+	["lyric"] = true,
 	["visualizer"] = true,
+	["visualiser"] = true,
 	["official visualizer"] = true,
+	["official visualiser"] = true,
+	["music video"] = true,
 	["audio"] = true,
 	["video"] = true,
+	["audio only"] = true,
 	["m v"] = true,
-	["mv"] = true
+	["mv"] = true,
+	["hd"] = true,
+	["hq"] = true,
+	["4k"] = true
 }
 
 ---@param title string
@@ -174,6 +183,35 @@ function meta.videoUrl(id)
 	return "https://www.youtube.com/watch?v=" .. text
 end
 
+--- The video id a YouTube URL names, from `watch?v=`, `youtu.be/`, `shorts/` or `embed/`.
+---@param text string?
+---@return string?
+local function videoIdInUrl(text)
+	if type(text) ~= "string" then return nil end
+	local url = text:match("[Hh][Tt][Tt][Pp][Ss]?://[^%s]+")
+	if url == nil then return nil end
+	local id = url:match("[?&]v=([%w_%-]+)")
+	if id ~= nil then return id end
+	id = url:match("youtu%.be/([%w_%-]+)")
+	if id ~= nil then return id end
+	id = url:match("youtube%.com/shorts/([%w_%-]+)")
+	if id ~= nil then return id end
+	return url:match("youtube%.com/embed/([%w_%-]+)")
+end
+meta.videoIdInUrl = videoIdInUrl
+
+--- The video id a comment tag carries, from the URL `meta.comment` writes on its first line.
+---@param comment string?
+---@return string?
+function meta.videoIdFromComment(comment)
+	if type(comment) ~= "string" then return nil end
+	for line in comment:gmatch("[^\r\n]+") do
+		local id = videoIdInUrl(line)
+		if id ~= nil then return id end
+	end
+	return nil
+end
+
 --- The comment tag: the video's URL and the first line of its description, as yt-dlp writes.
 ---@param info beat.ytdl.Info
 ---@return string?
@@ -225,7 +263,10 @@ function meta.changes(info, opts)
 
 	-- A track YouTube marks as music carries the release's own album and artist; that beats a
 	-- playlist's display title (a fan upload's "(Full Album)" title is not the album's name).
-	local album = musicAlbum or playlistTitle or naming.album(opts.subfolder, cleanChannel)
+	-- A single video is its own single: its album is the cleaned track title rather than the
+	-- download folder, so beat's library does not file every single under the folder as an album.
+	local album = musicAlbum or playlistTitle or title
+	if album == "" then album = naming.album(opts.subfolder, cleanChannel) end
 	local albumArtist
 	if musicArtist ~= nil then
 		albumArtist = primaryArtist(channelName(musicArtist))

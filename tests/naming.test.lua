@@ -61,6 +61,10 @@ test.it("avoids overwriting a file that is already there", function()
 
 	local free = naming.availableName("Artist", "Song", "abcdefghijk", "webm", function() return false end)
 	test.equal(free, "Artist - Song.webm")
+
+	test.equal(naming.nameAt("Artist - Song", "webm", "abcdefghijk", 1), "Artist - Song.webm")
+	test.equal(naming.nameAt("Artist - Song", "webm", "abcdefghijk", 2), "Artist - Song (2).webm")
+	test.equal(naming.nameAt("Artist - Song", "webm", "abcdefghijk", 1000), "Artist - Song [abcdefghijk].webm")
 end)
 
 test.it("maps formats to containers and extensions", function()

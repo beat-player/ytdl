@@ -87,6 +87,23 @@ function naming.fileName(artist, title, id, ext)
 	return stem .. "." .. ext:gsub("[^%w]", "")
 end
 
+--- The name at `number` in a folder's sequence of unique names: the bare stem at 1,
+--- `stem (2).ext` through `(999)`, then `stem [id].ext` after that. The fallback at 1000 is
+--- already tied to the video, so it is the last candidate the sequence offers.
+---@param stem string
+---@param ext string
+---@param id string?
+---@param number number?
+---@return string
+function naming.nameAt(stem, ext, id, number)
+	local at = type(number) == "number" and math.floor(number) or 1
+	if at <= 1 then return stem .. "." .. ext end
+	if at <= 999 then return stem .. " (" .. at .. ")." .. ext end
+	local fallback = clean(tostring(id or ""))
+	if fallback == "" then fallback = "audio" end
+	return stem .. " [" .. fallback .. "]." .. ext
+end
+
 --- Picks a file name in a folder that does not overwrite an existing file: `name.ext`, then
 --- `name (2).ext`, and so on. `exists` is given the candidate file name inside the folder.
 ---@param artist string?
@@ -97,15 +114,11 @@ end
 ---@return string
 function naming.availableName(artist, title, id, ext, exists)
 	local stem = naming.fileName(artist, title, id)
-	local name = stem .. "." .. ext
-	if not exists(name) then return name end
-	for number = 2, 999 do
-		local candidate = stem .. " (" .. number .. ")." .. ext
-		if not exists(candidate) then return candidate end
+	for number = 1, 1000 do
+		local candidate = naming.nameAt(stem, ext, id, number)
+		if not exists(candidate) or number == 1000 then return candidate end
 	end
-	local fallback = clean(tostring(id or ""))
-	if fallback == "" then fallback = "audio" end
-	return stem .. " [" .. fallback .. "]." .. ext
+	return naming.nameAt(stem, ext, id, 1000)
 end
 
 --- The hidden temporary file a download writes before moving it into place: it keeps the final
@@ -119,6 +132,32 @@ function naming.partialPath(path)
 	local stem, ext = base:match("^(.+)(%.[^%.]+)$")
 	if stem == nil or stem == "" then stem, ext = base, "" end
 	return dir .. "." .. stem .. ".part" .. ext
+end
+
+--- The hidden raw stream name yt writes beside a download before remuxing it, with the raw
+--- container's extension (`.m4a` or `.webm`) over the path's own extension.
+---@param path string
+---@param rawExt string? # Includes the dot; defaults to the path's own extension
+---@return string
+function naming.rawDownloadPath(path, rawExt)
+	local dir, base = path:match("^(.*[/\\])([^/\\]+)$")
+	if dir == nil then dir, base = "", path end
+	local stem, ext = base:match("^(.+)(%.[^%.]+)$")
+	if stem == nil or stem == "" then stem, ext = base, "" end
+	if type(rawExt) == "string" and rawExt ~= "" then ext = rawExt end
+	return dir .. "." .. stem .. ".raw" .. ext
+end
+
+--- The hidden file treble builds a tag rewrite in before replacing the file at `path`, which is
+--- the same shape as its own `temporaryPath`.
+---@param path string
+---@return string
+function naming.tagWritePath(path)
+	local dir, base = path:match("^(.*[/\\])([^/\\]+)$")
+	if dir == nil then dir, base = "", path end
+	local stem, ext = base:match("^(.+)(%.[^%.]+)$")
+	if stem == nil or stem == "" then stem, ext = base, "" end
+	return dir .. "." .. stem .. ".treble-write" .. ext
 end
 
 --- A format setting or message value as the container yt downloads: Opus is WebM, AAC is M4A.
@@ -179,15 +218,11 @@ end
 ---@return string
 function naming.availableTrackName(index, title, id, ext, exists)
 	local stem = naming.trackFileName(index, title, id)
-	local name = stem .. "." .. ext
-	if not exists(name) then return name end
-	for number = 2, 999 do
-		local candidate = stem .. " (" .. number .. ")." .. ext
-		if not exists(candidate) then return candidate end
+	for number = 1, 1000 do
+		local candidate = naming.nameAt(stem, ext, id, number)
+		if not exists(candidate) or number == 1000 then return candidate end
 	end
-	local fallback = clean(tostring(id or ""))
-	if fallback == "" then fallback = "audio" end
-	return stem .. " [" .. fallback .. "]." .. ext
+	return naming.nameAt(stem, ext, id, 1000)
 end
 
 --- The folder a downloaded playlist is placed in under the subfolder: its cleaned title, or the

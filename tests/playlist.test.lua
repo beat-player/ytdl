@@ -1,10 +1,11 @@
 local test = require("lde-test")
 local worker = require("beat-ytdl.worker")
 
----@return { fs: beat.ytdl.FsModule, made: table<string, boolean>, deleted: string[] }
+---@return { fs: beat.ytdl.FsModule, made: table<string, boolean>, deleted: string[], moved: { from: string, to: string }[] }
 local function fakeFs()
 	local made = {}
 	local deleted = {}
+	local moved = {}
 	---@type beat.ytdl.FsModule
 	local fs = {
 		mkdirAll = function(dir)
@@ -15,9 +16,13 @@ local function fakeFs()
 		delete = function(path)
 			deleted[#deleted + 1] = path
 			return true
+		end,
+		move = function(from, to)
+			moved[#moved + 1] = { from = from, to = to }
+			return true
 		end
 	}
-	return { fs = fs, made = made, deleted = deleted }
+	return { fs = fs, made = made, deleted = deleted, moved = moved }
 end
 
 ---@class PlaylistTest.State
@@ -127,7 +132,9 @@ local function collect(job, yt, fs)
 	end
 	---@return boolean
 	local function notCancelled() return false end
-	worker.perform(job, send, notCancelled, yt, fs)
+	---@type beat.ytdl.WorkerHooks
+	local hooks = { writeTags = function() return true end }
+	worker.perform(job, send, notCancelled, yt, fs, hooks)
 	return events
 end
 
@@ -185,8 +192,12 @@ test.it("downloads a playlist into its folder and tags each track with its index
 	test.equal(secondChanges.title, "Cyber Sex")
 	test.equal(secondChanges.album, "Hot Pink")
 	test.equal(#fake.state.downloads, 2)
-	test.equal(fake.state.downloads[1], first.path)
-	test.equal(fake.state.downloads[2], second.path)
+	test.equal(fake.state.downloads[1], "/music/YouTube/Hot Pink/.01 - Woman.part.m4a")
+	test.equal(fake.state.downloads[2], "/music/YouTube/Hot Pink/.02 - Cyber Sex.part.m4a")
+	local firstMove = assert(fs.moved[1])
+	local secondMove = assert(fs.moved[2])
+	test.equal(firstMove.to, first.path)
+	test.equal(secondMove.to, second.path)
 	test.equal(#fake.state.thumbnails, 2)
 	local firstThumb = assert(fake.state.thumbnails[1])
 	test.equal(firstThumb.url, "https://img.example/vid00000001.jpg")

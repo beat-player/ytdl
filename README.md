@@ -28,16 +28,17 @@ Open **Downloads** in the sidebar.
 - **Preview**: click a playlist to see its tracks, with a checkbox per track, **Select all** / **Clear selection**, and **Download album**. Tracks are downloaded in playlist order.
 - **Paste links**: paste one or more YouTube video or playlist links (separated by spaces, commas or new lines) into the field. A video link downloads that video; a playlist link opens its preview.
 - **Format**: the dropdown beside the header chooses **AAC (m4a)** or **Opus (.opus)** for new downloads. It opens as a floating menu over the page and closes when you pick an option or press outside it.
-- **Queue**: each job shows progress, the current track, Cancel while running, and wrapped errors. Finished, failed and cancelled cards have a close button that removes just that card; **Clear finished** removes all of them. Finished downloads are added to the beat library; finished albums show **Match on MusicBrainz** (when the MusicBrainz plugin is loaded) and **Open album**.
+- **Queue**: each job shows progress, the current track, Cancel while running, and wrapped errors. Finished, failed and cancelled cards have a close button that removes just that card; **Clear finished** removes all of them. Finished downloads are added to the beat library; finished albums show **Match on MusicBrainz** (when the MusicBrainz plugin is loaded) and **Open album**. Finished, failed and cancelled album cards also offer **Download again** when a track is missing or failed; it skips videos already on disk and downloads only the rest. Duplicate videos are skipped with a count of tracks already in your library.
+- **Resume**: each file is downloaded under a hidden temporary name, tagged with all its metadata and cover, and only then renamed to its final name. The queue is saved in `<beat config>/ytdl-cache`; after a crash or restart unfinished jobs remove leftover temporary files, resume automatically, and skip tracks already complete.
 
 The tags written to each file are:
 
 - **title** and **artist**: YouTube Music metadata when the video is marked as a track, otherwise split from the title (`Artist - Title`), with the channel as the artist fallback,
-- **album** and **albumArtist**: the track's music release or playlist album and artist, or the subfolder/channel fallback,
+- **album** and **albumArtist**: for playlist tracks the track's music release or playlist album and artist; for a single video its YouTube Music release when present, otherwise the cleaned video title and its artist,
 - **track** and **trackCount** for playlist tracks, **date** from the release year or upload date, **comment** with the video URL and first description line,
 - **cover**: the thumbnail centre-cropped to a square unless **Keep as is** is chosen.
 
-The playlist's solved-player cache and cover/thumbnail cache live in `<beat config>/ytdl-cache`. Downloads go to `<music folder>/<subfolder>`; playlists get a folder of their own inside it.
+The playlist's solved-player cache, cover/thumbnail cache, video-id index and saved queue live in `<beat config>/ytdl-cache`. Downloads go to `<music folder>/<subfolder>`; playlists get a folder of their own inside it.
 
 Settings → Plugins → **YouTube downloads** sets:
 

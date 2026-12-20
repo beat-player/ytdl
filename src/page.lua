@@ -182,6 +182,7 @@ end
 ---@field jobActions wonderland.StyleBuilder
 ---@field jobMatchWidth number
 ---@field jobOpenWidth number
+---@field jobAgainWidth number
 
 ---@param ctx beat.ui.Context
 ---@param column number
@@ -223,16 +224,24 @@ local function buildStyles(ctx, column, mobile)
 	local resultRowHeight = resultThumbH + ctx:px(16)
 	local listPad = ctx:px(8)
 	local rowPad = ctx:px(8)
-	local rowInner = column - listPad * 2 - rowPad * 2
+	-- Every list row spans the list's inner width (the padding is inside that width), and its
+	-- children share that same inner box: the result, track and download rows all use it.
+	local rowWidth = column - listPad * 2
+	local rowInner = rowWidth - rowPad * 2
 	local resultGap = ctx:px(12)
 	local metaWidth = ctx:px(44)
 	local countWidth = mobile and ctx:px(78) or ctx:px(96)
 	local chevronWidth = mobile and 0 or ctx:px(20)
 	local resultButtonWidth = mobile and ctx:px(76) or ctx:px(92)
-	local playlistTrailing = countWidth + ctx:px(8) + (chevronWidth > 0 and (chevronWidth + ctx:px(8)) or 0)
-	local videoTrailing = metaWidth + ctx:px(8) + resultButtonWidth + ctx:px(8)
-	local resultTextWidth = math.max(ctx:px(72), rowInner - resultThumbW - resultGap - playlistTrailing)
-	local resultVideoTextWidth = math.max(ctx:px(72), rowInner - resultThumbW - resultGap - videoTrailing)
+	local resultTextWidth = math.max(
+		ctx:px(72),
+		rowInner - resultThumbW - countWidth - (chevronWidth > 0 and chevronWidth or 0)
+			- resultGap * (chevronWidth > 0 and 3 or 2)
+	)
+	local resultVideoTextWidth = math.max(
+		ctx:px(72),
+		rowInner - resultThumbW - metaWidth - resultButtonWidth - resultGap * 3
+	)
 	local moreRowHeight = ctx:px(36)
 
 	local previewBackHeight = ctx:px(34)
@@ -243,7 +252,7 @@ local function buildStyles(ctx, column, mobile)
 
 	local trackRowHeight = ctx:px(52)
 	local trackPad = ctx:px(6)
-	local trackRowWidth = column - listPad * 2
+	local trackRowWidth = rowWidth
 	local trackInner = trackRowWidth - trackPad * 2
 	local trackGap = ctx:px(8)
 	local trackCheckboxSize = ctx:px(20)
@@ -281,6 +290,7 @@ local function buildStyles(ctx, column, mobile)
 	local jobActionsHeight = ctx:px(30)
 	local jobMatchWidth = ctx:px(178)
 	local jobOpenWidth = ctx:px(98)
+	local jobAgainWidth = ctx:px(140)
 	local function statusRowStyle(width)
 		return sty():row():w(width):h(ctx:px(24)):gap(statusGap):align("center"):justify("end")
 	end
@@ -324,10 +334,10 @@ local function buildStyles(ctx, column, mobile)
 		resultThumbH = resultThumbH,
 		resultRowHeight = resultRowHeight,
 		resultRow = sty()
-			:row():w(rowInner):h(resultRowHeight):pad(0, rowPad, 0, rowPad):gap(resultGap):align("center")
+			:row():w(rowWidth):h(resultRowHeight):pad(0, rowPad, 0, rowPad):gap(resultGap):align("center")
 			:radius(ctx:radius("sm")),
 		resultRowHover = sty()
-			:row():w(rowInner):h(resultRowHeight):pad(0, rowPad, 0, rowPad):gap(resultGap):align("center")
+			:row():w(rowWidth):h(resultRowHeight):pad(0, rowPad, 0, rowPad):gap(resultGap):align("center")
 			:radius(ctx:radius("sm")):bg(ctx:color("hover")),
 		resultTextWidth = resultTextWidth,
 		resultVideoTextWidth = resultVideoTextWidth,
@@ -404,7 +414,8 @@ local function buildStyles(ctx, column, mobile)
 		jobActionsHeight = jobActionsHeight,
 		jobActions = sty():row():w(jobInner):h(jobActionsHeight):gap(ctx:px(8)):align("center"):justify("end"),
 		jobMatchWidth = jobMatchWidth,
-		jobOpenWidth = jobOpenWidth
+		jobOpenWidth = jobOpenWidth,
+		jobAgainWidth = jobAgainWidth
 	}
 end
 
@@ -1049,10 +1060,12 @@ local function downloadsView(styles, app, ctx, service, column)
 				})
 			end
 			local statusRow = div():style(statusRowStyle):children(statusChildren)
+			local label = job.label
+			if job.resumed == true then label = label .. " · resumed" end
 			local top = div():style(
 				sty():row():w(column - panelPad * 2):h(styles.jobTopHeight):gap(panelGap):align("center"):justify("space-between")
 			):children({
-				text(job.label):style(styles.jobLabel),
+				text(label):style(styles.jobLabel),
 				statusRow
 			})
 
@@ -1077,7 +1090,7 @@ local function downloadsView(styles, app, ctx, service, column)
 			elseif job.status == "downloading" or job.status == "cancelling" then
 				barValue = byteFormat.fraction(job.received, job.total)
 				indeterminate = barValue == nil
-			elseif job.status == "starting" or job.status == "adding" or job.status == "tagging" then
+			elseif job.status == "starting" or job.status == "adding" then
 				indeterminate = true
 			end
 			panelChildren[#panelChildren + 1] = ui.progressBar(ctx, {
@@ -1089,23 +1102,49 @@ local function downloadsView(styles, app, ctx, service, column)
 			})
 			contentHeight += panelGap + ctx:px(4)
 
-			if job.status == "done" and job.albumId ~= nil then
-				local buttons = {}
-				if hasBrainz then
-					buttons[#buttons + 1] = ui.button(ctx, {
-						label = "Match on MusicBrainz",
-						icon = "search",
-						onClick = { type = "ytdl:matchAlbum", custom = true, albumId = job.albumId },
+			local canAgain = service ~= nil and service:canDownloadAgain(job) == true
+			if (job.status == "done" and job.albumId ~= nil) or canAgain then
+				local specs = {}
+				if job.status == "done" and job.albumId ~= nil then
+					if hasBrainz then
+						specs[#specs + 1] = {
+							label = "Match on MusicBrainz",
+							icon = "search",
+							onClick = { type = "ytdl:matchAlbum", custom = true, albumId = job.albumId },
+							height = ctx:px(28),
+							width = styles.jobMatchWidth
+						}
+					end
+					specs[#specs + 1] = {
+						label = "Open album",
+						onClick = { type = "navigate", page = { kind = "album", id = job.albumId } },
 						height = ctx:px(28),
-						width = styles.jobMatchWidth
+						width = styles.jobOpenWidth
+					}
+				end
+				if canAgain then
+					specs[#specs + 1] = {
+						label = "Download again",
+						onClick = job.downloadAgainMessage,
+						height = ctx:px(28),
+						width = styles.jobAgainWidth
+					}
+				end
+				local gap = ctx:px(8)
+				local total = 0
+				for _, spec in ipairs(specs) do total = total + spec.width end
+				local available = detailWidth - gap * (#specs - 1)
+				local scale = total > available and total > 0 and available / total or 1
+				local buttons = {}
+				for _, spec in ipairs(specs) do
+					buttons[#buttons + 1] = ui.button(ctx, {
+						label = spec.label,
+						icon = spec.icon,
+						onClick = spec.onClick,
+						height = spec.height,
+						width = math.floor(spec.width * scale)
 					})
 				end
-				buttons[#buttons + 1] = ui.button(ctx, {
-					label = "Open album",
-					onClick = { type = "navigate", page = { kind = "album", id = job.albumId } },
-					height = ctx:px(28),
-					width = styles.jobOpenWidth
-				})
 				local actions = div():style(styles.jobActions):children(buttons)
 				panelChildren[#panelChildren + 1] = actions
 				contentHeight += panelGap + styles.jobActionsHeight
