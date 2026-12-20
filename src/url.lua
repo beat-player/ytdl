@@ -66,6 +66,69 @@ function url.videoId(input)
 	return nil
 end
 
+-- A plain playlist id is longer than a video id and starts with one of YouTube's playlist prefixes.
+local PLAYLIST_PREFIXES = { "OLAK5uy_", "PL", "RD", "UU", "LL", "FL" }
+
+---@param id string?
+---@return string?
+local function playlistBare(id)
+	if id == nil or #id <= 11 or id:match("^[%w_%-]+$") == nil then return nil end
+	for _, prefix in ipairs(PLAYLIST_PREFIXES) do
+		if id:sub(1, #prefix) == prefix then return id end
+	end
+	return nil
+end
+
+--- The id of a YouTube playlist from a playlist URL (`/playlist?list=…`) or a bare playlist id.
+---@param input string
+---@return string?
+function url.playlistId(input)
+	local text = trim(input)
+	if text == "" then return nil end
+
+	if text:match("^[%w_%-]+$") ~= nil then return playlistBare(text) end
+
+	local host, rest = text:match("^https?://([^/?#]+)(.*)$")
+	if host == nil then
+		host, rest = text:match("^([^/?#]+)(/.*)$")
+	end
+	if host == nil or rest == nil then return nil end
+	host = normalizeHost(host)
+	if host ~= "youtube.com" and host ~= "youtube-nocookie.com" then return nil end
+
+	local path = rest:match("^([^?#]*)") or ""
+	if path ~= "/playlist" and path ~= "/playlist/" then return nil end
+	local list = rest:match("[?&]list=([%w_%-]+)")
+	if list == nil or list == "" then return nil end
+	return list
+end
+
+---@class beat.ytdl.ParsedLink
+---@field kind "video"|"playlist"
+---@field id string
+---@field input string
+
+--- What a pasted link names: a video (a watch/share/shorts link) or a playlist.
+---@param input string
+---@return beat.ytdl.ParsedLink?
+function url.classify(input)
+	local text = trim(input)
+	if text == "" then return nil end
+	local video = url.videoId(text)
+	if video ~= nil then return { kind = "video", id = video, input = text } end
+	local playlist = url.playlistId(text)
+	if playlist ~= nil then return { kind = "playlist", id = playlist, input = text } end
+	return nil
+end
+
+--- Whether a string is a YouTube video or playlist link (or a bare id).
+---@param input string?
+---@return boolean
+function url.isLink(input)
+	if type(input) ~= "string" then return false end
+	return url.classify(input) ~= nil
+end
+
 --- A pasted block of text as the distinct YouTube links in it and the tokens that were not.
 --- Links may be separated by new lines, spaces or commas.
 ---@param text string?

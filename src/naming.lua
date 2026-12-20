@@ -129,6 +129,90 @@ function naming.container(format)
 	return "webm"
 end
 
+--- The extension a downloaded file is written with: Opus is remuxed into Ogg (`.opus`) and AAC
+--- into M4A (`.m4a`), whatever container yt asked for.
+---@param container unknown
+---@return "opus"|"m4a"
+function naming.extension(container)
+	if naming.container(container) == "m4a" then return "m4a" end
+	return "opus"
+end
+
+--- The leading two-digit number a playlist track's file name starts with.
+---@param index number?
+---@return string
+function naming.trackPrefix(index)
+	local number = type(index) == "number" and math.floor(index) or 1
+	if number < 1 then number = 1 end
+	return string.format("%02d", number)
+end
+
+--- A playlist track's file name stem: `NN - Title`, falling back to the video id when the title
+--- cleans away to nothing. `ext` is appended when given.
+---@param index number?
+---@param title string?
+---@param id string?
+---@param ext string?
+---@return string
+function naming.trackFileName(index, title, id, ext)
+	local prefix = naming.trackPrefix(index)
+	local cleanTitle = clean(tostring(title or ""))
+	local stem
+	if cleanTitle ~= "" then
+		stem = prefix .. " - " .. cleanTitle
+	else
+		local fallback = clean(tostring(id or ""))
+		stem = fallback ~= "" and (prefix .. " - " .. fallback) or prefix
+	end
+	stem = truncateUtf8(stem, MAX_NAME_BYTES)
+	if ext == nil or ext == "" then return stem end
+	return stem .. "." .. ext:gsub("[^%w]", "")
+end
+
+--- Picks a playlist track file name that does not overwrite an existing file in the playlist's
+--- folder: `NN - Title.ext`, then `NN - Title (2).ext`, and so on.
+---@param index number?
+---@param title string?
+---@param id string?
+---@param ext string
+---@param exists fun(name: string): boolean
+---@return string
+function naming.availableTrackName(index, title, id, ext, exists)
+	local stem = naming.trackFileName(index, title, id)
+	local name = stem .. "." .. ext
+	if not exists(name) then return name end
+	for number = 2, 999 do
+		local candidate = stem .. " (" .. number .. ")." .. ext
+		if not exists(candidate) then return candidate end
+	end
+	local fallback = clean(tostring(id or ""))
+	if fallback == "" then fallback = "audio" end
+	return stem .. " [" .. fallback .. "]." .. ext
+end
+
+--- The folder a downloaded playlist is placed in under the subfolder: its cleaned title, or the
+--- playlist id when the title has nothing usable left.
+---@param title string?
+---@param id string?
+---@return string
+function naming.playlistFolder(title, id)
+	local name = clean(tostring(title or ""))
+	if name == "" then name = clean(tostring(id or "")) end
+	if name == "" then name = "Playlist" end
+	name = truncateUtf8(name, MAX_NAME_BYTES)
+	if name == "" then return "Playlist" end
+	return name
+end
+
+--- A key that is safe as a file name inside the plugin's cache folder.
+---@param text string?
+---@return string
+function naming.cacheKey(text)
+	local key = clean(tostring(text or ""))
+	if key == "" then return "item" end
+	return truncateUtf8(key, 64)
+end
+
 --- The download folder's path relative to the music root. Nested subfolders are kept, with each
 --- segment cleaned so a setting cannot write outside the root or name an unportable folder. An
 --- empty setting means the default folder.
@@ -145,13 +229,21 @@ function naming.folder(subfolder)
 	return table.concat(segments, "/")
 end
 
+--- The raw subfolder setting, cleaned only enough to be a usable album name: empty when unset so
+--- a video without music metadata can fall back to its channel.
+---@param subfolder unknown
+---@return string
+function naming.albumSubfolder(subfolder)
+	return trim(tostring(subfolder or ""))
+end
+
 --- The album tag a download gets: the subfolder setting when one is set, otherwise the channel
 --- (or the default folder when a video has no channel either).
 ---@param subfolder unknown
 ---@param channel string?
 ---@return string
 function naming.album(subfolder, channel)
-	local raw = trim(tostring(subfolder or ""))
+	local raw = naming.albumSubfolder(subfolder)
 	if raw ~= "" then return raw end
 	local uploader = trim(tostring(channel or ""))
 	if uploader ~= "" then return uploader end

@@ -1,15 +1,26 @@
--- The plugin's settings card on the Plugins page: where downloads go inside the music folder and
--- the format a new download starts with. The card is given only a theme and a width (not the
--- window's UI context), so it builds its rows from wonderland directly, the way beat's own
--- settings cards do.
+-- The plugin's settings card on the Plugins page: where downloads go inside the music folder, the
+-- format a new download starts with, whether thumbnails are cropped square, and whether finished
+-- albums are matched on MusicBrainz automatically. The format control is the same floating
+-- dropdown the downloads page uses. The card is given only a theme and a width (not the window's
+-- UI context), so it builds its rows from wonderland directly, the way beat's own settings cards
+-- do.
 local wonderland = require("wonderland")
+local ui = require("beat-ui")
+local settingsList = require("beat.app.components.settings_list")
+local formatmenu = require("beat-ytdl.formatmenu")
 
 local div, text, sty = wonderland.div, wonderland.text, wonderland.sty
 
 ---@type beat.PluginSettingMessage
-local SET_OPUS = { type = "pluginSetting", plugin = "ytdl", key = "format", value = "webm" }
+local SET_KEEP_THUMBNAIL = { type = "pluginSetting", plugin = "ytdl", key = "keepThumbnail", value = true }
 ---@type beat.PluginSettingMessage
-local SET_AAC = { type = "pluginSetting", plugin = "ytdl", key = "format", value = "m4a" }
+local SET_CROP_THUMBNAIL = { type = "pluginSetting", plugin = "ytdl", key = "keepThumbnail", value = false }
+
+---@param value boolean
+---@return beat.PluginSettingMessage
+local function typedAutoMatch(value)
+	return { type = "pluginSetting", plugin = "ytdl", key = "autoMatch", value = value }
+end
 
 ---@param value string
 ---@return beat.PluginSettingMessage
@@ -22,8 +33,7 @@ local function submitSubfolder() return nil end
 
 local ROW_HEIGHT = 34
 local BUTTON_HEIGHT = 32
-local COPY_HEIGHT = 14
-local GAP = 8
+local GAP = 10
 
 ---@class beat.ytdl.SettingsStyles
 ---@field column wonderland.StyleBuilder
@@ -35,7 +45,11 @@ local GAP = 8
 ---@field secondary wonderland.StyleBuilder
 ---@field primaryLabel wonderland.StyleBuilder
 ---@field secondaryLabel wonderland.StyleBuilder
----@field copy wonderland.StyleBuilder
+---@field formatButton wonderland.StyleBuilder
+---@field formatButtonHover wonderland.StyleBuilder
+---@field formatLabel wonderland.StyleBuilder
+---@field formatWidth number
+---@field buttonWidth number
 
 ---@type table<beat.Theme, table<number, beat.ytdl.SettingsStyles>>
 local styleCache = setmetatable({}, { __mode = "k" })
@@ -53,9 +67,16 @@ local function stylesFor(theme, width)
 	if found ~= nil then return found end
 
 	local labelWidth = theme:px(104)
-	local gap = theme:px(10)
-	local buttonWidth = math.max(theme:px(84), math.min(theme:px(126), math.floor((width - labelWidth - gap * 3) / 2)))
+	local gap = theme:space(GAP)
+	local buttonWidth = math.max(
+		theme:px(56),
+		math.min(theme:px(126), math.floor((width - labelWidth - gap - theme:px(6)) / 2))
+	)
 	local fieldWidth = math.max(theme:px(80), width - labelWidth - gap)
+	local formatWidth = math.max(theme:px(100), math.min(theme:px(160), width - labelWidth - gap))
+	local iconSize = theme:px(16)
+	local formatPad = theme:px(10)
+	local formatGap = theme:px(6)
 	local radius = theme:radius("sm")
 	---@param primary boolean
 	---@return wonderland.StyleBuilder
@@ -70,9 +91,9 @@ local function stylesFor(theme, width)
 	end
 	---@type beat.ytdl.SettingsStyles
 	local styles = {
-		column = sty():w(width):column():gap(theme:space(GAP)),
-		row = sty():row():w(width):h(theme:px(ROW_HEIGHT)):gap(gap):align("center"),
-		label = theme:s():w(labelWidth):text(theme:type("sm")):fg(theme:color("muted")),
+		column = sty():w(width):column():gap(gap),
+		row = sty():row():w(width):h(theme:px(ROW_HEIGHT)):gap(gap):align("center"):justify("space-between"),
+		label = theme:s():w(labelWidth):text(theme:type("sm")):fg(theme:color("text")):ellipsis(),
 		field = sty()
 			:w(fieldWidth):h(theme:px(ROW_HEIGHT)):row():align("center")
 			:pad(0, theme:px(10), 0, theme:px(10)):radius(radius):bg(theme:color("bg"))
@@ -82,7 +103,15 @@ local function stylesFor(theme, width)
 		secondary = buttonStyle(false),
 		primaryLabel = theme:s():text(theme:type("sm")):weight("semibold"):fg(theme.accentInk),
 		secondaryLabel = theme:s():text(theme:type("sm")):weight("semibold"):fg(theme:color("text")),
-		copy = theme:s():w(width):h(theme:px(COPY_HEIGHT)):text(theme:type("xs")):fg(theme:color("faint")):ellipsis()
+		formatButton = sty()
+			:row():w(formatWidth):h(theme:px(BUTTON_HEIGHT)):pad(0, formatPad, 0, formatPad):gap(formatGap):align("center")
+			:radius(radius):bg(theme:color("hover")):border(theme:px(1), theme:color("border")),
+		formatButtonHover = sty()
+			:row():w(formatWidth):h(theme:px(BUTTON_HEIGHT)):pad(0, formatPad, 0, formatPad):gap(formatGap):align("center")
+			:radius(radius):bg(theme:color("active")):border(theme:px(1), theme:color("border")),
+		formatLabel = theme:s():w(formatWidth - formatPad * 2 - iconSize - formatGap):text(theme:type("sm")):weight("semibold"):fg(theme:color("text")):ellipsis(),
+		formatWidth = formatWidth,
+		buttonWidth = buttonWidth
 	}
 	byWidth[width] = styles
 	return styles
@@ -93,15 +122,30 @@ end
 ---@param label string
 ---@param message beat.PluginSettingMessage
 ---@return wonderland.Element
-local function formatButton(styles, selected, label, message)
+local function textButton(styles, selected, label, message)
 	local button = div():style(selected and styles.primary or styles.secondary):onClick(message)
 	return button:children(text(label):style(selected and styles.primaryLabel or styles.secondaryLabel))
+end
+
+--- The left edge of the format button's menu: the card's content is centred in the page column, so
+--- the card inner width's right edge is the content box centre plus half the view width.
+---@param app beat.App
+---@param ctx beat.PluginSettingsContext
+---@param theme beat.Theme
+---@param formatWidth number
+---@param window { width: number, height: number }
+---@return number
+local function formatMenuX(app, ctx, theme, formatWidth, window)
+	local uiCtx = app:ui(window)
+	local pad = theme:space(uiCtx.mobile and 16 or 32)
+	local center = window.width - pad - uiCtx.contentWidth / 2
+	return center + ctx.width / 2 - formatWidth
 end
 
 ---@type beat.PluginSettingsDefinition
 local settings = {
 	title = "YouTube downloads",
-	defaults = { subfolder = "YouTube", format = "m4a" },
+	defaults = { subfolder = "YouTube", format = "m4a", keepThumbnail = false, autoMatch = true },
 	---@param app beat.App
 	---@param ctx beat.PluginSettingsContext
 	---@return wonderland.Element
@@ -111,10 +155,41 @@ local settings = {
 		local values = ctx.values
 		local subfolder = type(values.subfolder) == "string" and values.subfolder or "YouTube"
 		local formatValue = values.format == "m4a" and "m4a" or "webm"
+		local keepThumbnail = values.keepThumbnail == true
+		local autoMatch = values.autoMatch ~= false
 		local shown = subfolder ~= "" and subfolder or "YouTube"
+		local window = assert(app.window)
 		local field = div():style(styles.field)
 			:input({ name = "ytdl:subfolder", value = subfolder, oninput = typedSubfolder, onsubmit = submitSubfolder })
 			:children(text(shown):style(styles.fieldText))
+		local formatButton = div():style(styles.formatButton):hover(styles.formatButtonHover)
+			:onClick({
+				type = "open",
+				overlay = "ytdl:formatMenu",
+				target = "settings",
+				plugin = ctx.plugin,
+				format = formatValue,
+				x = formatMenuX(app, ctx, theme, styles.formatWidth, window),
+				width = styles.formatWidth,
+				buttonHeight = theme:px(BUTTON_HEIGHT)
+			})
+			:children({
+				text(formatmenu.names[formatValue] or ""):style(styles.formatLabel),
+				ui.icon(app:ui(window), {
+					name = "chevronDown",
+					size = theme:px(16),
+					colour = theme:color("muted")
+				})
+			})
+		local toggle, toggleWidth = settingsList.toggle(app, {
+			on = autoMatch,
+			onClick = typedAutoMatch(not autoMatch)
+		})
+		local thumbGap = theme:px(6)
+		local thumbWidth = styles.buttonWidth * 2 + thumbGap
+		local brainzGap = theme:space(GAP)
+		local brainzLabelWidth = math.max(theme:px(80), ctx.width - toggleWidth - brainzGap)
+		local brainzLabel = theme:s():w(brainzLabelWidth):text(theme:type("sm")):fg(theme:color("text")):ellipsis()
 		return div():style(styles.column):children({
 			div():style(styles.row):children({
 				text("Subfolder"):style(styles.label),
@@ -122,10 +197,19 @@ local settings = {
 			}),
 			div():style(styles.row):children({
 				text("Format"):style(styles.label),
-				formatButton(styles, formatValue == "webm", "Opus (webm)", SET_OPUS),
-				formatButton(styles, formatValue == "m4a", "AAC (m4a)", SET_AAC)
+				formatButton
 			}),
-			text("Saved under your music folder; added to the library after each download."):style(styles.copy)
+			div():style(styles.row):children({
+				text("Thumbnail"):style(styles.label),
+				div():style(sty():row():w(thumbWidth):h(theme:px(BUTTON_HEIGHT)):gap(thumbGap):align("center")):children({
+					textButton(styles, not keepThumbnail, "Crop square", SET_CROP_THUMBNAIL),
+					textButton(styles, keepThumbnail, "Keep as is", SET_KEEP_THUMBNAIL)
+				})
+			}),
+			div():style(styles.row):children({
+				text("Tag albums with MusicBrainz after download"):style(brainzLabel),
+				toggle
+			})
 		})
 	end,
 	---@param app beat.App
@@ -133,7 +217,7 @@ local settings = {
 	---@return number
 	height = function(app, _ctx)
 		local theme = app.services.appearance.theme
-		return theme:px(ROW_HEIGHT * 2 + COPY_HEIGHT) + theme:space(GAP * 2)
+		return theme:px(ROW_HEIGHT) * 4 + theme:space(GAP) * 3
 	end
 }
 

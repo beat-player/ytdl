@@ -144,7 +144,7 @@ test.it("downloads into the subfolder and reports the split title and file name"
 	test.equal(done.artist, "Daft Punk")
 	test.equal(done.author, "Daft Punk")
 	test.equal(done.videoId, "jNQXAC9IVRw")
-	test.equal(done.path, "/music/YouTube/Daft Punk - Around the World.webm")
+	test.equal(done.path, "/music/YouTube/Daft Punk - Around the World.opus")
 	test.equal(done.container, "webm")
 end)
 
@@ -191,7 +191,7 @@ end)
 
 test.it("does not overwrite an existing download", function()
 	local fs = fakeFs()
-	fs.files["/music/YouTube/jawed - Me at the zoo.webm"] = true
+	fs.files["/music/YouTube/jawed - Me at the zoo.opus"] = true
 	---@type beat.ytdl.YtFormat
 	local format = {
 		itag = 251,
@@ -209,7 +209,7 @@ test.it("does not overwrite an existing download", function()
 	local events = collect(JOB, fake.yt, fs.fs)
 	local done = assert(events[#events])
 	test.equal(done.kind, "done")
-	test.equal(done.path, "/music/YouTube/jawed - Me at the zoo (2).webm")
+	test.equal(done.path, "/music/YouTube/jawed - Me at the zoo (2).opus")
 end)
 
 test.it("reports an info failure and closes the downloader", function()
@@ -259,7 +259,7 @@ test.it("reports a failed download and cleans its partial file", function()
 	local last = assert(events[#events])
 	test.equal(last.kind, "error")
 	test.equal(last.message, "HTTP 403")
-	test.equal(fs.deleted[1], "/music/YouTube/.Artist - Song.part.webm")
+	test.equal(fs.deleted[1], "/music/YouTube/.Artist - Song.part.opus")
 end)
 
 test.it("cancels before starting when the cancel channel already has a request", function()
@@ -308,7 +308,7 @@ test.it("cancels mid-download from the progress callback and removes the partial
 	local kinds = {}
 	for _, event in ipairs(events) do kinds[#kinds + 1] = event.kind end
 	test.equal(table.concat(kinds, ","), "started,cancelled")
-	test.equal(fs.deleted[1], "/music/YouTube/.Artist - Song.part.webm")
+	test.equal(fs.deleted[1], "/music/YouTube/.Artist - Song.part.opus")
 	test.equal(fake.state.closed, true)
 end)
 
@@ -335,5 +335,5 @@ test.it("turns a downloader exception into an error event", function()
 	test.equal(last.kind, "error")
 	local message = assert(last.message)
 	test.truthy(message:find("connection reset", 1, true) ~= nil)
-	test.equal(fs.deleted[1], "/music/YouTube/.Artist - Song.part.webm")
+	test.equal(fs.deleted[1], "/music/YouTube/.Artist - Song.part.opus")
 end)

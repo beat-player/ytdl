@@ -37,6 +37,28 @@ test.it("parses several pasted links, deduplicates ids and reports bad tokens", 
 	test.equal(invalid[1], "https://example.com/x")
 end)
 
+test.it("reads playlist links and ids apart from video links", function()
+	test.equal(links.playlistId("https://www.youtube.com/playlist?list=PLJd2wQJpxe4Pt4HqLVAYbB8EbxMyNyeTb"), "PLJd2wQJpxe4Pt4HqLVAYbB8EbxMyNyeTb")
+	test.equal(links.playlistId("https://music.youtube.com/playlist?list=OLAK5uy_abcdefghijklmnopqrstuvwxyz"), "OLAK5uy_abcdefghijklmnopqrstuvwxyz")
+	test.equal(links.playlistId("OLAK5uy_abcdefghijklmnopqrstuvwxyz"), "OLAK5uy_abcdefghijklmnopqrstuvwxyz")
+	test.equal(links.playlistId("PLJd2wQJpxe4Pt4HqLVAYbB8EbxMyNyeTb"), "PLJd2wQJpxe4Pt4HqLVAYbB8EbxMyNyeTb")
+	test.equal(links.playlistId("jNQXAC9IVRw"), nil)
+	test.equal(links.playlistId("https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PL123"), nil)
+	test.equal(links.playlistId("https://example.com/playlist?list=PL123"), nil)
+
+	local playlist = links.classify("https://www.youtube.com/playlist?list=PLJd2wQJpxe4Pt4HqLVAYbB8EbxMyNyeTb")
+	test.equal(playlist and playlist.kind, "playlist")
+	test.equal(playlist and playlist.id, "PLJd2wQJpxe4Pt4HqLVAYbB8EbxMyNyeTb")
+	test.equal(playlist and playlist.input, "https://www.youtube.com/playlist?list=PLJd2wQJpxe4Pt4HqLVAYbB8EbxMyNyeTb")
+
+	local video = links.classify("https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLJd2wQJpxe4Pt4HqLVAYbB8EbxMyNyeTb")
+	test.equal(video and video.kind, "video")
+	test.equal(video and video.id, "jNQXAC9IVRw")
+	test.equal(links.classify("doja cat hot pink"), nil)
+	test.equal(links.isLink("https://youtu.be/jNQXAC9IVRw"), true)
+	test.equal(links.isLink("doja cat hot pink"), false)
+end)
+
 test.it("reports no links for an empty paste", function()
 	local valid, invalid = links.parseList("   \n\t ")
 	test.equal(#valid, 0)

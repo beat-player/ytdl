@@ -63,12 +63,17 @@ test.it("avoids overwriting a file that is already there", function()
 	test.equal(free, "Artist - Song.webm")
 end)
 
-test.it("maps formats to containers and cleans a download folder", function()
+test.it("maps formats to containers and extensions", function()
 	test.equal(naming.container("webm"), "webm")
 	test.equal(naming.container("m4a"), "m4a")
 	test.equal(naming.container("opus"), "webm")
 	test.equal(naming.container("aac"), "m4a")
 	test.equal(naming.container(nil), "webm")
+	test.equal(naming.extension("webm"), "opus")
+	test.equal(naming.extension("opus"), "opus")
+	test.equal(naming.extension("m4a"), "m4a")
+	test.equal(naming.extension("aac"), "m4a")
+	test.equal(naming.extension(nil), "opus")
 
 	test.equal(naming.folder("YouTube"), "YouTube")
 	test.equal(naming.folder(""), "YouTube")
@@ -83,6 +88,30 @@ test.it("uses the subfolder as the album or falls back to the channel", function
 	test.equal(naming.album("My Music", "Some Channel"), "My Music")
 	test.equal(naming.album("", "Some Channel"), "Some Channel")
 	test.equal(naming.album(nil, nil), "YouTube")
+end)
+
+test.it("numbers playlist tracks and keeps them inside their playlist folder", function()
+	test.equal(naming.trackFileName(1, "Woman", "vid00000001", "m4a"), "01 - Woman.m4a")
+	test.equal(naming.trackFileName(12, "Cyber Sex", "vid00000002", "opus"), "12 - Cyber Sex.opus")
+	test.equal(naming.trackFileName(3, "A/B: C?", "vid00000003"), "03 - A B C")
+	test.equal(naming.trackFileName(4, "", "vid00000004", "m4a"), "04 - vid00000004.m4a")
+	test.equal(naming.trackFileName(0, "Song"), "01 - Song")
+
+	local taken = { ["01 - Woman.m4a"] = true, ["01 - Woman (2).m4a"] = true }
+	test.equal(
+		naming.availableTrackName(1, "Woman", "vid00000001", "m4a", function(name) return taken[name] == true end),
+		"01 - Woman (3).m4a"
+	)
+	test.equal(
+		naming.availableTrackName(1, "Woman", "vid00000001", "m4a", function() return false end),
+		"01 - Woman.m4a"
+	)
+
+	test.equal(naming.playlistFolder("Hot Pink", "OLAK5uy_abc"), "Hot Pink")
+	test.equal(naming.playlistFolder(" A/B: Album? ", "id"), "A B Album")
+	test.equal(naming.playlistFolder("", "OLAK5uy_abc"), "OLAK5uy_abc")
+	test.equal(naming.playlistFolder("   ", ""), "Playlist")
+	test.equal(naming.playlistFolder("..", "id"), "id")
 end)
 
 test.it("names hidden partial files with the final extension", function()

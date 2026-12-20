@@ -7,7 +7,7 @@
 	],
 	"dependencies": {
 		"yt": {
-			"git": "https://github.com/beat-player/yt.git"
+			"version": "^0.2.0"
 		},
 		"threading": {
 			"version": "^0.2.4"
@@ -17,6 +17,12 @@
 		},
 		"path": {
 			"version": "^0.1.0"
+		},
+		"treble": {
+			"version": "^0.2.17"
+		},
+		"image": {
+			"version": "^0.1.4"
 		}
 	},
 	"devDependencies": {

@@ -2,6 +2,7 @@
 -- one settings card sets the subfolder and default format.
 local beat = require("beat")
 local downloads = require("beat-ytdl.downloads")
+local formatmenu = require("beat-ytdl.formatmenu")
 local page = require("beat-ytdl.page")
 local settings = require("beat-ytdl.settings")
 
@@ -16,6 +17,7 @@ return beat.plugin({
 		downloads.bundleFile = handle.file
 		handle.service("ytdl:downloads", downloads)
 		handle.page("ytdl:downloads", page)
+		handle.overlay("ytdl:formatMenu", formatmenu)
 		handle.nav({
 			id = "ytdl:downloads",
 			title = "Downloads",

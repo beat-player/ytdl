@@ -28,4 +28,28 @@ function format.fraction(received, total)
 	return math.max(0, math.min(1, received / total))
 end
 
+--- A duration as `m:ss` or `h:mm:ss`, for a search result or a playlist track.
+---@param seconds number?
+---@return string
+function format.clock(seconds)
+	if type(seconds) ~= "number" or seconds ~= seconds or seconds < 0 then return "" end
+	local whole = math.floor(seconds + 0.5)
+	local minutes = math.floor(whole / 60)
+	local rest = whole % 60
+	if minutes >= 60 then
+		return string.format("%d:%02d:%02d", math.floor(minutes / 60), minutes % 60, rest)
+	end
+	return string.format("%d:%02d", minutes, rest)
+end
+
+--- `N singular` / `N plural`, for video counts and track counts.
+---@param count number
+---@param singular string
+---@param plural string?
+---@return string
+function format.count(count, singular, plural)
+	local word = count == 1 and singular or (plural or (singular .. "s"))
+	return string.format("%d %s", count, word)
+end
+
 return format
