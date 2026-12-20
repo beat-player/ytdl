@@ -29,7 +29,7 @@ Open **Downloads** in the sidebar.
 - **Paste links**: paste one or more YouTube video or playlist links (separated by spaces, commas or new lines) into the field. A video link downloads that video; a playlist link opens its preview.
 - **Format**: the dropdown beside the header chooses **AAC (m4a)** or **Opus (.opus)** for new downloads. It opens as a floating menu over the page and closes when you pick an option or press outside it.
 - **Download buttons**: a search result or preview whose video or playlist is already in the queue shows **Queued**, **Downloading…** or **Downloaded** in place of its button, so it cannot be queued twice.
-- **Failed and skipped tracks**: a track that fails does not stop its album. Failed tracks are tried once more, one at a time, after the rest; an age-restricted track is skipped without a retry. The finished card says "N of M downloaded" and lists up to five "Failed: title — reason" and "Skipped: title — age-restricted" lines. When YouTube rate-limits (HTTP 429 or its bot check), downloads drop to one at a time and the track is retried.
+- **Failed and skipped tracks**: a track that fails does not stop its album. Failed tracks are tried once more, one at a time, after the rest; an age-restricted track is skipped without a retry. The finished card says "N of M downloaded" and lists up to five failed or skipped tracks, each with its reason ("HTTP 403", "Age-restricted") beside it; a red marker shows a failed track, a grey one a skipped track. When YouTube rate-limits (HTTP 429 or its bot check), downloads drop to one at a time and the track is retried.
 - **Queue**: each job shows progress, the current track, Cancel while running, and wrapped errors. Finished, failed and cancelled cards have a close button that removes just that card; **Clear finished** removes all of them. Finished downloads are added to the beat library; finished albums show **Match on MusicBrainz** (when the MusicBrainz plugin is loaded) and **Open album**. Finished, failed and cancelled album cards also offer **Download again** when a track is missing or failed; it skips videos already on disk and downloads only the failed and missing tracks. Duplicate videos are skipped with a count of tracks already in your library.
 - **Resume**: each file is downloaded under a hidden temporary name, tagged with all its metadata and cover, and only then renamed to its final name. The queue is saved in `<beat config>/ytdl-cache`; after a crash or restart unfinished jobs remove leftover temporary files, resume automatically, and skip tracks already complete.
 
@@ -48,7 +48,7 @@ Settings → Plugins → **YouTube downloads** sets:
 - **Format**, using the same dropdown as the Downloads page (default `AAC (m4a)`),
 - **Thumbnail**: **Crop square** or **Keep as is**,
 - **Parallel downloads**: how many tracks download at once across all jobs, 1 to 4 (default 3); albums share this limit with single videos,
-- **Tag albums with MusicBrainz after download**: automatically matches and tags finished albums when the MusicBrainz plugin is loaded.
+- **MusicBrainz**: tag albums after they download; automatically matches and tags finished albums when the MusicBrainz plugin is loaded.
 
 ## Development
 

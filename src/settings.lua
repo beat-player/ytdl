@@ -8,6 +8,7 @@
 local wonderland = require("wonderland")
 local ui = require("beat-ui")
 local settingsList = require("beat.app.components.settings_list")
+local metrics = require("beat.app.components.helpers.metrics")
 local formatmenu = require("beat-ytdl.formatmenu")
 
 local div, text, sty = wonderland.div, wonderland.text, wonderland.sty
@@ -59,6 +60,8 @@ end
 ---@field column wonderland.StyleBuilder
 ---@field row wonderland.StyleBuilder
 ---@field label wonderland.StyleBuilder
+---@field value wonderland.StyleBuilder # The control column every row lines its control up in
+---@field valueX number # Where that column starts inside the card
 ---@field field wonderland.StyleBuilder
 ---@field fieldText wonderland.StyleBuilder
 ---@field primary wonderland.StyleBuilder
@@ -69,15 +72,22 @@ end
 ---@field formatButtonHover wonderland.StyleBuilder
 ---@field formatLabel wonderland.StyleBuilder
 ---@field formatWidth number
----@field buttonWidth number
+---@field stepper wonderland.StyleBuilder
+---@field stepButton wonderland.StyleBuilder
+---@field stepGlyph wonderland.StyleBuilder
+---@field stepValueBox wonderland.StyleBuilder
+---@field stepValue wonderland.StyleBuilder
+---@field caption wonderland.StyleBuilder?
+---@field toggleRow wonderland.StyleBuilder
 
 ---@type table<beat.Theme, table<number, beat.ytdl.SettingsStyles>>
 local styleCache = setmetatable({}, { __mode = "k" })
 
+---@param app beat.App
 ---@param theme beat.Theme
 ---@param width number
 ---@return beat.ytdl.SettingsStyles
-local function stylesFor(theme, width)
+local function stylesFor(app, theme, width)
 	local byWidth = styleCache[theme]
 	if byWidth == nil then
 		byWidth = {}
@@ -86,18 +96,23 @@ local function stylesFor(theme, width)
 	local found = byWidth[width]
 	if found ~= nil then return found end
 
-	local labelWidth = theme:px(104)
 	local gap = theme:space(GAP)
-	local buttonWidth = math.max(
-		theme:px(56),
-		math.min(theme:px(126), math.floor((width - labelWidth - gap - theme:px(6)) / 2))
-	)
-	local fieldWidth = math.max(theme:px(80), width - labelWidth - gap)
-	local formatWidth = math.max(theme:px(100), math.min(theme:px(160), width - labelWidth - gap))
+	-- One label column for every row, so the controls all start at the same x.
+	local labelWidth = math.max(theme:px(96), math.min(theme:px(160), math.floor(width * 0.3)))
+	local valueWidth = math.max(theme:px(120), width - labelWidth - gap)
+	local buttonGap = theme:px(6)
+	local buttonWidth = math.max(theme:px(56), math.min(theme:px(126), math.floor((valueWidth - buttonGap) / 2)))
+	local formatWidth = math.min(theme:px(160), valueWidth)
 	local iconSize = theme:px(16)
 	local formatPad = theme:px(10)
 	local formatGap = theme:px(6)
 	local radius = theme:radius("sm")
+	-- The stepper is beat-musicbrainz's: square buttons either side of a bold value.
+	local stepSize = theme:px(28)
+	local stepValueWidth = theme:px(52)
+	local stepGap = theme:px(8)
+	local _, toggleWidth = settingsList.toggle(app, { on = false, onClick = typedAutoMatch(true) })
+	local captionWidth = valueWidth - toggleWidth - gap
 	---@param primary boolean
 	---@return wonderland.StyleBuilder
 	local function buttonStyle(primary)
@@ -112,10 +127,12 @@ local function stylesFor(theme, width)
 	---@type beat.ytdl.SettingsStyles
 	local styles = {
 		column = sty():w(width):column():gap(gap),
-		row = sty():row():w(width):h(theme:px(ROW_HEIGHT)):gap(gap):align("center"):justify("space-between"),
-		label = theme:s():w(labelWidth):text(theme:type("sm")):fg(theme:color("text")):ellipsis(),
+		row = sty():row():w(width):h(theme:px(ROW_HEIGHT)):gap(gap):align("center"),
+		label = theme:s():w(labelWidth):text(theme:type("sm")):weight("semibold"):fg(theme:color("text")):ellipsis(),
+		value = sty():row():w(valueWidth):h(theme:px(ROW_HEIGHT)):gap(buttonGap):align("center"),
+		valueX = labelWidth + gap,
 		field = sty()
-			:w(fieldWidth):h(theme:px(ROW_HEIGHT)):row():align("center")
+			:w(valueWidth):h(theme:px(ROW_HEIGHT)):row():align("center")
 			:pad(0, theme:px(10), 0, theme:px(10)):radius(radius):bg(theme:color("bg"))
 			:border(theme:px(1), theme:color("border")),
 		fieldText = theme:s():wrel(1.0):text(theme:type("sm")):fg(theme:color("text")):ellipsis(),
@@ -131,7 +148,18 @@ local function stylesFor(theme, width)
 			:radius(radius):bg(theme:color("active")):border(theme:px(1), theme:color("border")),
 		formatLabel = theme:s():w(formatWidth - formatPad * 2 - iconSize - formatGap):text(theme:type("sm")):weight("semibold"):fg(theme:color("text")):ellipsis(),
 		formatWidth = formatWidth,
-		buttonWidth = buttonWidth
+		stepper = sty():row():h(stepSize):gap(stepGap):align("center"),
+		stepButton = sty()
+			:size(stepSize, stepSize):radius(radius):row():align("center"):justify("center")
+			:bg(theme:color("elevated")):border(theme:px(1), theme:color("border")),
+		stepGlyph = theme:s():text(theme:type("md")):weight("semibold"):fg(theme:color("text")),
+		stepValueBox = sty():w(stepValueWidth):h(stepSize):row():align("center"):justify("center"),
+		stepValue = theme:s():text(theme:type("base")):weight("bold"):fg(theme:color("text")),
+		-- Beside the switch, what it does; left out where the card is too narrow to say it.
+		caption = captionWidth >= theme:px(96)
+			and theme:s():w(captionWidth):text(theme:type("sm")):fg(theme:color("muted")):ellipsis()
+			or nil,
+		toggleRow = sty():row():w(valueWidth):h(theme:px(ROW_HEIGHT)):gap(gap):align("center")
 	}
 	byWidth[width] = styles
 	return styles
@@ -147,19 +175,28 @@ local function textButton(styles, selected, label, message)
 	return button:children(text(label):style(selected and styles.primaryLabel or styles.secondaryLabel))
 end
 
---- The left edge of the format button's menu: the card's content is centred in the page column, so
---- the card inner width's right edge is the content box centre plus half the view width.
+--- The left edge of the format button's menu: the card's content is centred in the page column,
+--- and the button starts the control column `valueX` in from the card's left edge.
 ---@param app beat.App
 ---@param ctx beat.PluginSettingsContext
 ---@param theme beat.Theme
----@param formatWidth number
+---@param valueX number
 ---@param window { width: number, height: number }
 ---@return number
-local function formatMenuX(app, ctx, theme, formatWidth, window)
+local function formatMenuX(app, ctx, theme, valueX, window)
 	local uiCtx = app:ui(window)
-	local pad = theme:space(uiCtx.mobile and 16 or 32)
-	local center = window.width - pad - uiCtx.contentWidth / 2
-	return center + ctx.width / 2 - formatWidth
+	-- The content box starts after the sidebar and the page padding; measured from the left, the
+	-- body's scroll bar on its right does not move it.
+	local center = metrics.sidebarWidth(app, window.width) + metrics.pad(app, window.width) + uiCtx.contentWidth / 2
+	return center - ctx.width / 2 + valueX
+end
+
+---@param styles beat.ytdl.SettingsStyles
+---@param label string
+---@param control wonderland.Element
+---@return wonderland.Element
+local function settingRow(styles, label, control)
+	return div():style(styles.row):children({ text(label):style(styles.label), control })
 end
 
 ---@type beat.PluginSettingsDefinition
@@ -177,7 +214,7 @@ local settings = {
 	---@return wonderland.Element
 	view = function(app, ctx)
 		local theme = app.services.appearance.theme
-		local styles = stylesFor(theme, ctx.width)
+		local styles = stylesFor(app, theme, ctx.width)
 		local values = ctx.values
 		local subfolder = type(values.subfolder) == "string" and values.subfolder or "YouTube"
 		local formatValue = values.format == "m4a" and "m4a" or "webm"
@@ -196,7 +233,7 @@ local settings = {
 				target = "settings",
 				plugin = ctx.plugin,
 				format = formatValue,
-				x = formatMenuX(app, ctx, theme, styles.formatWidth, window),
+				x = formatMenuX(app, ctx, theme, styles.valueX, window),
 				width = styles.formatWidth,
 				buttonHeight = theme:px(BUTTON_HEIGHT)
 			})
@@ -208,63 +245,33 @@ local settings = {
 					colour = theme:color("muted")
 				})
 			})
-		local toggle, toggleWidth = settingsList.toggle(app, {
+		local toggle = settingsList.toggle(app, {
 			on = autoMatch,
 			onClick = typedAutoMatch(not autoMatch)
 		})
-		local thumbGap = theme:px(6)
-		local thumbWidth = styles.buttonWidth * 2 + thumbGap
-		local brainzGap = theme:space(GAP)
-		local brainzLabelWidth = math.max(theme:px(80), ctx.width - toggleWidth - brainzGap)
-		local brainzLabel = theme:s():w(brainzLabelWidth):text(theme:type("sm")):fg(theme:color("text")):ellipsis()
-		local stepButton = theme:px(28)
-		local stepValueWidth = theme:px(36)
-		local stepGap = theme:px(8)
-		local stepControlWidth = stepButton * 2 + stepValueWidth + stepGap * 2
-		local stepLabelWidth = math.max(theme:px(80), ctx.width - stepControlWidth - theme:space(GAP))
-		local stepBase = sty()
-			:size(stepButton, stepButton):radius(theme:radius("sm")):row():align("center"):justify("center")
-			:bg(theme:color("elevated")):border(theme:px(1), theme:color("border"))
-		local stepGlyph = theme:s():text(theme:type("md")):weight("semibold"):fg(theme:color("text"))
-		local stepLabel = theme:s():w(stepLabelWidth):text(theme:type("sm")):fg(theme:color("text")):ellipsis()
-		local stepValue = theme:s():text(theme:type("sm")):weight("semibold"):fg(theme:color("text"))
-		local stepper = div()
-			:style(sty():row():w(stepControlWidth):h(stepButton):gap(stepGap):align("center"):justify("center"))
-			:children({
-				div():style(stepBase)
-					:onClick(ctx.set("parallelDownloads", math.max(MIN_PARALLEL, parallel - 1)))
-					:children({ text("−"):style(stepGlyph) }),
-				div():style(sty():w(stepValueWidth):h(stepButton):row():align("center"):justify("center")):children({
-					text(tostring(parallel)):style(stepValue)
-				}),
-				div():style(stepBase)
-					:onClick(ctx.set("parallelDownloads", math.min(MAX_PARALLEL, parallel + 1)))
-					:children({ text("+"):style(stepGlyph) })
-			})
+		local toggleChildren = { toggle }
+		local caption = styles.caption
+		if caption ~= nil then
+			toggleChildren[2] = text("Tag albums after they download"):style(caption)
+		end
+		local stepper = div():style(styles.stepper):children({
+			div():style(styles.stepButton)
+				:onClick(ctx.set("parallelDownloads", math.max(MIN_PARALLEL, parallel - 1)))
+				:children({ text("−"):style(styles.stepGlyph) }),
+			div():style(styles.stepValueBox):children({ text(tostring(parallel)):style(styles.stepValue) }),
+			div():style(styles.stepButton)
+				:onClick(ctx.set("parallelDownloads", math.min(MAX_PARALLEL, parallel + 1)))
+				:children({ text("+"):style(styles.stepGlyph) })
+		})
 		return div():style(styles.column):children({
-			div():style(styles.row):children({
-				text("Subfolder"):style(styles.label),
-				field
-			}),
-			div():style(styles.row):children({
-				text("Format"):style(styles.label),
-				formatButton
-			}),
-			div():style(styles.row):children({
-				text("Thumbnail"):style(styles.label),
-				div():style(sty():row():w(thumbWidth):h(theme:px(BUTTON_HEIGHT)):gap(thumbGap):align("center")):children({
-					textButton(styles, not keepThumbnail, "Crop square", SET_CROP_THUMBNAIL),
-					textButton(styles, keepThumbnail, "Keep as is", SET_KEEP_THUMBNAIL)
-				})
-			}),
-			div():style(styles.row):children({
-				text("Parallel downloads"):style(stepLabel),
-				stepper
-			}),
-			div():style(styles.row):children({
-				text("Tag albums with MusicBrainz after download"):style(brainzLabel),
-				toggle
-			})
+			settingRow(styles, "Subfolder", field),
+			settingRow(styles, "Format", div():style(styles.value):children({ formatButton })),
+			settingRow(styles, "Thumbnail", div():style(styles.value):children({
+				textButton(styles, not keepThumbnail, "Crop square", SET_CROP_THUMBNAIL),
+				textButton(styles, keepThumbnail, "Keep as is", SET_KEEP_THUMBNAIL)
+			})),
+			settingRow(styles, "Parallel downloads", div():style(styles.value):children({ stepper })),
+			settingRow(styles, "MusicBrainz", div():style(styles.toggleRow):children(toggleChildren))
 		})
 	end,
 	---@param app beat.App

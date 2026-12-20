@@ -478,7 +478,7 @@ test.it("finishes an album around a track that fails twice and downloads only th
 	test.equal(service.rateLimited, false)
 	scan(service)
 	test.equal(job.status, "done")
-	test.equal(job.detail, "Doja Cat · 4 of 5 downloaded")
+	test.equal(job.detail, "4 of 5 downloaded")
 	test.equal(emittedCount("musicbrainz:matchAlbum"), 1, "the tracks that did download are matched")
 	test.equal(service:canDownloadAgain(job), true)
 

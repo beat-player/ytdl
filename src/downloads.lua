@@ -1048,7 +1048,7 @@ local function updateAlbumProgress(job)
 	if job.fraction == nil or fraction > job.fraction then job.fraction = fraction end
 	if not job.cancelRequested and job.failureMessage == nil then
 		local text = tostring(done) .. " of " .. tostring(total) .. " done"
-		if active > 0 then text = text .. " · " .. tostring(active) .. " downloading" end
+		if active > 0 then text = text .. ", " .. tostring(active) .. " downloading" end
 		if job.detail ~= text then job.detail = text end
 	end
 end
@@ -2182,7 +2182,6 @@ function Service:finishJob(job, library, track)
 		if job.skipped ~= nil and job.skipped > 0 then
 			text = text .. ", " .. tostring(job.skipped) .. " already in your library"
 		end
-		if job.artist ~= nil and job.artist ~= "" then text = job.artist .. " · " .. text end
 		job.detail = text
 	else
 		job.detail = job.path ~= nil and path.basename(job.path) or job.detail

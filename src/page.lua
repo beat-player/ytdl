@@ -6,6 +6,7 @@ local wonderland = require("wonderland")
 local ui = require("beat-ui")
 local cache = require("beat-ui.cache")
 local measure = require("beat-ui.measure")
+local textWidth = require("beat.app.components.helpers.measure")
 local url = require("beat-ytdl.url")
 local byteFormat = require("beat-ytdl.format")
 local meta = require("beat-ytdl.meta")
@@ -13,6 +14,7 @@ local naming = require("beat-ytdl.naming")
 local downloads = require("beat-ytdl.downloads")
 local formatmenu = require("beat-ytdl.formatmenu")
 local platform = require("beat.platform")
+local metrics = require("beat.app.components.helpers.metrics")
 
 local div, text, sty = wonderland.div, wonderland.text, wonderland.sty
 
@@ -86,7 +88,6 @@ end
 ---@field headerHeight number
 ---@field headerTextWidth number
 ---@field title wonderland.StyleBuilder
----@field copy wonderland.StyleBuilder
 ---@field formatWidth number
 ---@field formatHeight number
 ---@field formatButton wonderland.StyleBuilder
@@ -102,7 +103,10 @@ end
 ---@field tabWidth number
 ---@field tabHeight number
 ---@field toolbarInfoWidth number
----@field toolbarInfo wonderland.StyleBuilder
+---@field tabs wonderland.StyleBuilder
+---@field toolbarInfoBox wonderland.StyleBuilder
+---@field toolbarInfoFace wonderland.StyleBuilder
+---@field toolbarInfo table<number, wonderland.StyleBuilder> # By the measured width of the text
 ---@field messageBoxPad number
 ---@field messageText wonderland.StyleBuilder
 ---@field messageError wonderland.StyleBuilder
@@ -118,6 +122,11 @@ end
 ---@field resultVideoTextWidth number
 ---@field resultTitle wonderland.StyleBuilder
 ---@field resultSubtitle wonderland.StyleBuilder
+---@field resultVideoTitle wonderland.StyleBuilder
+---@field resultVideoSubtitle wonderland.StyleBuilder
+---@field resultText wonderland.StyleBuilder
+---@field resultVideoText wonderland.StyleBuilder
+---@field resultCount wonderland.StyleBuilder
 ---@field resultMeta wonderland.StyleBuilder
 ---@field resultTrailingWidth number
 ---@field resultButtonWidth number
@@ -133,7 +142,8 @@ end
 ---@field previewTextWidth number
 ---@field previewTitle wonderland.StyleBuilder
 ---@field previewSubtitle wonderland.StyleBuilder
----@field previewCopy wonderland.StyleBuilder
+---@field previewCount wonderland.StyleBuilder
+---@field previewText wonderland.StyleBuilder
 ---@field trackRowHeight number
 ---@field trackRow wonderland.StyleBuilder
 ---@field trackRowHover wonderland.StyleBuilder
@@ -151,7 +161,7 @@ end
 ---@field trackTitleMuted wonderland.StyleBuilder
 ---@field trackSubtitleMuted wonderland.StyleBuilder
 ---@field trackTextWidthMuted number
----@field trackStatus wonderland.StyleBuilder
+---@field trackStatusBox wonderland.StyleBuilder
 ---@field trackBoxDisabled wonderland.StyleBuilder
 ---@field trackTargetDisabled wonderland.StyleBuilder
 ---@field previewActionsHeight number
@@ -172,22 +182,26 @@ end
 ---@field jobPanelPad number
 ---@field jobPanelGap number
 ---@field jobTopHeight number
----@field jobLabelWidth number
----@field jobStatusAreaWidth number
----@field jobStatusWidth number
 ---@field jobCancelWidth number
 ---@field jobDismissSize number
----@field jobStatusRow wonderland.StyleBuilder
----@field jobStatusRowCancel wonderland.StyleBuilder
----@field jobStatusRowDismiss wonderland.StyleBuilder
----@field jobLabel wonderland.StyleBuilder
----@field jobStatus wonderland.StyleBuilder
----@field jobStatusDone wonderland.StyleBuilder
----@field jobStatusError wonderland.StyleBuilder
+---@field jobStatusGap number
+---@field jobTopRow wonderland.StyleBuilder
+---@field jobStatusRow table<number, wonderland.StyleBuilder> # By width: the status text's and its button's
+---@field jobTitle table<number, wonderland.StyleBuilder> # By width, what the status leaves
+---@field jobStatus table<"muted"|"success"|"danger", wonderland.StyleBuilder>
+---@field jobSourceRow wonderland.StyleBuilder
+---@field jobSource table<number, wonderland.StyleBuilder> # The source line by width, which a pill beside it shortens
 ---@field jobDetail wonderland.StyleBuilder
----@field jobDetailError wonderland.StyleBuilder
----@field jobProblemFailed wonderland.StyleBuilder
----@field jobProblemSkipped wonderland.StyleBuilder
+---@field problemRowHeight number
+---@field problemGap number
+---@field problemRow wonderland.StyleBuilder
+---@field problemMarkerFailed wonderland.StyleBuilder
+---@field problemMarkerSkipped wonderland.StyleBuilder
+---@field problemTitle table<number, wonderland.StyleBuilder> # By width, which the reason pill decides
+---@field problemMore wonderland.StyleBuilder
+---@field pillHeight number
+---@field pillFace table<"danger"|"muted", wonderland.StyleBuilder>
+---@field pillBox table<number, wonderland.StyleBuilder> # By width
 ---@field jobActionsHeight number
 ---@field jobActions wonderland.StyleBuilder
 ---@field jobMatchWidth number
@@ -204,9 +218,7 @@ local function buildStyles(ctx, column, mobile)
 	local pad = ctx:px(12)
 	local inner = column - pad * 2
 	local titleSize = ctx:type("xxl")
-	local copySize = ctx:type("sm")
 	local titleHeight = math.floor(titleSize * 1.25)
-	local copyHeight = math.floor(copySize * 1.4)
 	local formatWidth = ctx:px(160)
 	local formatHeight = ctx:px(32)
 	local formatPad = ctx:px(10)
@@ -214,8 +226,7 @@ local function buildStyles(ctx, column, mobile)
 	local formatGap = ctx:px(6)
 	local formatLabelWidth = formatWidth - formatPad * 2 - iconSize - formatGap
 	local headerTextWidth = math.max(ctx:px(100), column - formatWidth - ctx:px(12))
-	local headerTextHeight = titleHeight + ctx:px(4) + copyHeight
-	local headerHeight = math.max(headerTextHeight, formatHeight)
+	local headerHeight = math.max(titleHeight, formatHeight)
 
 	local searchButtonWidth = ctx:px(96)
 	local searchRowHeight = ctx:px(38)
@@ -229,8 +240,9 @@ local function buildStyles(ctx, column, mobile)
 	local detailLineHeight = math.floor(detailSize * 1.4)
 	local messagePad = ctx:px(14)
 
-	local resultThumbW = mobile and ctx:px(96) or ctx:px(128)
-	local resultThumbH = mobile and ctx:px(54) or ctx:px(72)
+	-- Smaller pictures at phone width leave the title more of the row.
+	local resultThumbW = mobile and ctx:px(64) or ctx:px(128)
+	local resultThumbH = mobile and ctx:px(36) or ctx:px(72)
 	local resultRowHeight = resultThumbH + ctx:px(16)
 	local listPad = ctx:px(8)
 	local rowPad = ctx:px(8)
@@ -239,7 +251,8 @@ local function buildStyles(ctx, column, mobile)
 	local rowWidth = column - listPad * 2
 	local rowInner = rowWidth - rowPad * 2
 	local resultGap = ctx:px(12)
-	local metaWidth = ctx:px(44)
+	-- Room for an hour-long video's "1:11:15".
+	local metaWidth = mobile and ctx:px(50) or ctx:px(56)
 	local countWidth = mobile and ctx:px(78) or ctx:px(96)
 	local chevronWidth = mobile and 0 or ctx:px(20)
 	-- Wide enough for the longest state the button shows, "Downloading…", with some padding.
@@ -258,8 +271,11 @@ local function buildStyles(ctx, column, mobile)
 	local previewBackHeight = ctx:px(34)
 	local previewThumbW = mobile and ctx:px(96) or ctx:px(128)
 	local previewThumbH = mobile and ctx:px(54) or ctx:px(72)
-	local previewHeaderHeight = previewThumbH
 	local previewTextWidth = math.max(ctx:px(100), column - previewThumbW - ctx:px(12))
+	local previewTitleSize = mobile and ctx:type("lg") or ctx:type("xl")
+	local previewTitleHeight = math.floor(previewTitleSize * 1.3)
+	local previewTextHeight = ctx:px(18)
+	local previewHeaderHeight = math.max(previewThumbH, previewTitleHeight + ctx:px(4) + previewTextHeight * 2)
 
 	local trackRowHeight = ctx:px(52)
 	local trackPad = ctx:px(6)
@@ -276,8 +292,9 @@ local function buildStyles(ctx, column, mobile)
 		ctx:px(60),
 		trackInner - trackCheckboxTarget - trackIndexWidth - trackThumbW - trackDurationWidth - trackGap * 4
 	)
-	-- A row that cannot be downloaded says why where its duration would be, which takes more room.
-	local trackStatusWidth = mobile and ctx:px(84) or ctx:px(100)
+	-- A row that cannot be downloaded says why in a pill where its duration would be, which takes
+	-- more room.
+	local trackStatusWidth = mobile and ctx:px(104) or ctx:px(116)
 	local trackTextWidthMuted = math.max(ctx:px(40), trackTextWidth + trackDurationWidth - trackStatusWidth)
 	local previewActionsHeight = ctx:px(36)
 	-- At phone width the buttons are sized to their labels so "N of M selected" fits between them.
@@ -295,19 +312,21 @@ local function buildStyles(ctx, column, mobile)
 	local jobPanelPad = ctx:px(12)
 	local jobPanelGap = ctx:px(8)
 	local jobInner = column - jobPanelPad * 2
-	local jobTopHeight = ctx:px(24)
-	local statusWidth = ctx:px(120)
+	local jobTopHeight = ctx:px(26)
 	local jobCancelWidth = ctx:px(78)
 	local jobDismissSize = ctx:px(24)
 	local statusGap = ctx:px(8)
-	local jobStatusAreaWidth = statusWidth + statusGap + jobCancelWidth
-	local jobLabelWidth = math.max(ctx:px(80), jobInner - jobStatusAreaWidth - jobPanelGap)
 	local jobActionsHeight = ctx:px(30)
 	local jobMatchWidth = ctx:px(178)
 	local jobOpenWidth = ctx:px(98)
 	local jobAgainWidth = ctx:px(140)
-	local function statusRowStyle(width)
-		return sty():row():w(width):h(ctx:px(24)):gap(statusGap):align("center"):justify("end")
+	local pillHeight = ctx:px(20)
+	local problemRowHeight = ctx:px(26)
+	local markerSize = ctx:px(8)
+	---@param token "danger"|"muted"
+	---@return wonderland.StyleBuilder
+	local function marker(token)
+		return sty():size(markerSize, markerSize):radius(ctx:radius("full")):bg(ctx:color(token))
 	end
 
 	return {
@@ -318,7 +337,6 @@ local function buildStyles(ctx, column, mobile)
 		headerHeight = headerHeight,
 		headerTextWidth = headerTextWidth,
 		title = ctx:s():w(headerTextWidth):h(titleHeight):text(titleSize):weight("bold"):fg(ctx:color("text")):ellipsis(),
-		copy = ctx:s():w(headerTextWidth):h(copyHeight):text(copySize):fg(ctx:color("muted")):ellipsis(),
 		formatWidth = formatWidth,
 		formatHeight = formatHeight,
 		formatButton = sty()
@@ -337,8 +355,11 @@ local function buildStyles(ctx, column, mobile)
 		toolbar = sty():row():w(column):h(toolbarHeight):gap(ctx:px(8)):align("center"):justify("space-between"),
 		tabWidth = tabWidth,
 		tabHeight = tabHeight,
+		tabs = sty():row():w(tabWidth * 2 + ctx:px(6)):h(tabHeight):gap(ctx:px(6)):align("center"),
+		toolbarInfoBox = sty():row():w(toolbarInfoWidth):h(toolbarHeight):align("center"):justify("end"),
 		toolbarInfoWidth = toolbarInfoWidth,
-		toolbarInfo = ctx:s():w(toolbarInfoWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis():justify("end"),
+		toolbarInfoFace = ctx:s():text(ctx:type("sm")):fg(ctx:color("muted")),
+		toolbarInfo = {},
 		messageBoxPad = messagePad,
 		messageText = ctx:s():w(inner):text(detailSize):fg(ctx:color("muted")):ellipsis(),
 		messageError = ctx:s():w(inner):text(detailSize):fg(ctx:color("danger")),
@@ -358,6 +379,11 @@ local function buildStyles(ctx, column, mobile)
 		resultVideoTextWidth = resultVideoTextWidth,
 		resultTitle = ctx:s():w(resultTextWidth):h(ctx:px(20)):text(ctx:type("base")):weight("semibold"):fg(ctx:color("text")):ellipsis(),
 		resultSubtitle = ctx:s():w(resultTextWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis(),
+		resultVideoTitle = ctx:s():w(resultVideoTextWidth):h(ctx:px(20)):text(ctx:type("base")):weight("semibold"):fg(ctx:color("text")):ellipsis(),
+		resultVideoSubtitle = ctx:s():w(resultVideoTextWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis(),
+		resultText = sty():column():w(resultTextWidth):h(ctx:px(40)):gap(ctx:px(2)):justify("center"),
+		resultVideoText = sty():column():w(resultVideoTextWidth):h(ctx:px(40)):gap(ctx:px(2)):justify("center"),
+		resultCount = ctx:s():w(countWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis():justify("end"),
 		resultMeta = ctx:s():w(metaWidth):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis():justify("end"),
 		resultTrailingWidth = countWidth,
 		resultButtonWidth = resultButtonWidth,
@@ -373,9 +399,10 @@ local function buildStyles(ctx, column, mobile)
 		previewThumbW = previewThumbW,
 		previewThumbH = previewThumbH,
 		previewTextWidth = previewTextWidth,
-		previewTitle = ctx:s():w(previewTextWidth):h(ctx:px(24)):text(ctx:type("lg")):weight("bold"):fg(ctx:color("text")):ellipsis(),
-		previewSubtitle = ctx:s():w(previewTextWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis(),
-		previewCopy = ctx:s():w(previewTextWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("faint")):ellipsis(),
+		previewTitle = ctx:s():w(previewTextWidth):h(previewTitleHeight):text(previewTitleSize):weight("bold"):fg(ctx:color("text")):ellipsis(),
+		previewSubtitle = ctx:s():w(previewTextWidth):h(previewTextHeight):text(ctx:type("sm")):weight("semibold"):fg(ctx:color("muted")):ellipsis(),
+		previewCount = ctx:s():w(previewTextWidth):h(previewTextHeight):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis(),
+		previewText = sty():column():w(previewTextWidth):h(previewHeaderHeight):gap(ctx:px(2)):justify("center"),
 		trackRowHeight = trackRowHeight,
 		trackRow = sty()
 			:row():w(trackRowWidth):h(trackRowHeight):pad(0, trackPad, 0, trackPad):gap(trackGap):align("center")
@@ -397,7 +424,7 @@ local function buildStyles(ctx, column, mobile)
 		trackTextWidthMuted = trackTextWidthMuted,
 		trackTitleMuted = ctx:s():w(trackTextWidthMuted):h(ctx:px(18)):text(ctx:type("sm")):weight("semibold"):fg(ctx:color("muted")):ellipsis(),
 		trackSubtitleMuted = ctx:s():w(trackTextWidthMuted):h(ctx:px(16)):text(ctx:type("xs")):fg(ctx:color("muted")):ellipsis(),
-		trackStatus = ctx:s():w(trackStatusWidth):h(ctx:px(18)):text(ctx:type("xs")):weight("semibold"):fg(ctx:color("muted")):ellipsis():justify("end"),
+		trackStatusBox = sty():row():w(trackStatusWidth):h(ctx:px(24)):align("center"):justify("end"),
 		trackBoxDisabled = sty():size(trackCheckboxSize, trackCheckboxSize):radius(ctx:radius("sm")):border(ctx:px(1.5), ctx:color("border")),
 		trackTargetDisabled = sty():size(trackCheckboxTarget, trackCheckboxTarget):align("center"):justify("center"),
 		previewActionsHeight = previewActionsHeight,
@@ -422,22 +449,33 @@ local function buildStyles(ctx, column, mobile)
 		jobPanelPad = jobPanelPad,
 		jobPanelGap = jobPanelGap,
 		jobTopHeight = jobTopHeight,
-		jobLabelWidth = jobLabelWidth,
-		jobStatusAreaWidth = jobStatusAreaWidth,
-		jobStatusWidth = statusWidth,
 		jobCancelWidth = jobCancelWidth,
 		jobDismissSize = jobDismissSize,
-		jobStatusRow = statusRowStyle(statusWidth),
-		jobStatusRowCancel = statusRowStyle(statusWidth + statusGap + jobCancelWidth),
-		jobStatusRowDismiss = statusRowStyle(statusWidth + statusGap + jobDismissSize),
-		jobLabel = ctx:s():w(jobLabelWidth):h(ctx:px(22)):text(ctx:type("base")):weight("semibold"):fg(ctx:color("text")):ellipsis(),
-		jobStatus = ctx:s():w(statusWidth):text(ctx:type("xs")):fg(ctx:color("muted")):ellipsis():justify("end"),
-		jobStatusDone = ctx:s():w(statusWidth):text(ctx:type("xs")):fg(ctx:color("success")):ellipsis():justify("end"),
-		jobStatusError = ctx:s():w(statusWidth):text(ctx:type("xs")):fg(ctx:color("danger")):ellipsis():justify("end"),
+		jobStatusGap = statusGap,
+		jobTopRow = sty():row():w(jobInner):h(jobTopHeight):gap(jobPanelGap):align("center"):justify("space-between"),
+		jobStatusRow = {},
+		jobTitle = {},
+		jobStatus = {
+			muted = ctx:s():text(ctx:type("sm")):weight("semibold"):fg(ctx:color("muted")),
+			success = ctx:s():text(ctx:type("sm")):weight("semibold"):fg(ctx:color("success")),
+			danger = ctx:s():text(ctx:type("sm")):weight("semibold"):fg(ctx:color("danger"))
+		},
+		jobSourceRow = sty():row():w(jobInner):h(detailLineHeight):gap(ctx:px(8)):align("center"),
+		jobSource = {},
 		jobDetail = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("muted")):ellipsis(),
-		jobDetailError = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("danger")),
-		jobProblemFailed = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("danger")):ellipsis(),
-		jobProblemSkipped = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("muted")):ellipsis(),
+		problemRowHeight = problemRowHeight,
+		problemGap = ctx:px(2),
+		problemRow = sty():row():w(jobInner):h(problemRowHeight):gap(ctx:px(10)):align("center"),
+		problemMarkerFailed = marker("danger"),
+		problemMarkerSkipped = marker("muted"),
+		problemTitle = {},
+		problemMore = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("muted")):ellipsis(),
+		pillHeight = pillHeight,
+		pillFace = {
+			danger = ctx:s():text(ctx:type("xs")):weight("semibold"):fg(ctx:color("danger")),
+			muted = ctx:s():text(ctx:type("xs")):weight("semibold"):fg(ctx:color("muted"))
+		},
+		pillBox = {},
 		jobActionsHeight = jobActionsHeight,
 		jobActions = sty():row():w(jobInner):h(jobActionsHeight):gap(ctx:px(8)):align("center"):justify("end"),
 		jobMatchWidth = jobMatchWidth,
@@ -560,6 +598,52 @@ local UNPLAYABLE_LABELS = { age_restricted = "Age-restricted", private = "Privat
 -- A finished album card lists at most this many failed or skipped tracks, then how many more.
 local PROBLEM_LINES = 5
 
+--- A short label in a rounded box, sized to its measured text: why a row cannot be downloaded, why
+--- a track failed. Boxes are kept by width in the page's styles.
+---@param app beat.App
+---@param ctx beat.ui.Context
+---@param styles beat.ytdl.PageStyles
+---@param label string
+---@param tone "danger"|"muted"
+---@return wonderland.Element
+---@return number width
+local function pill(app, ctx, styles, label, tone)
+	local face = styles.pillFace[tone]
+	local ink = textWidth.width(app, label, face) or measure.estimate(label, ctx:type("xs"), 0.55)
+	local width = math.ceil(ink) + ctx:px(16)
+	local box = styles.pillBox[width]
+	if box == nil then
+		box = sty()
+			:row():w(width):h(styles.pillHeight):align("center"):justify("center"):radius(ctx:radius("full"))
+			:bg(ctx:color("hover")):border(ctx:px(1), ctx:color("border"))
+		styles.pillBox[width] = box
+	end
+	return div():style(box):children({ text(label):style(face) }), width
+end
+
+--- A text face kept by width in `byWidth`, for lines whose width depends on what sits beside them.
+---@param ctx beat.ui.Context
+---@param byWidth table<number, wonderland.StyleBuilder>
+---@param width number
+---@param color "text"|"muted"
+---@param size number
+---@return wonderland.StyleBuilder
+local function faceOfWidth(ctx, byWidth, width, color, size)
+	local style = byWidth[width]
+	if style == nil then
+		style = ctx:s():w(width):text(size):fg(ctx:color(color)):ellipsis()
+		byWidth[width] = style
+	end
+	return style
+end
+
+--- A track problem's reason as the pill shows it: "HTTP 403", "Age-restricted".
+---@param reason string
+---@return string
+local function reasonLabel(reason)
+	return (reason:gsub("^%l", string.upper))
+end
+
 ---@param state "queued"|"active"|"done"
 ---@return string
 local function downloadButtonLabel(state)
@@ -634,10 +718,12 @@ local function formatAnchor(app, ctx, styles, column)
 	local theme = ctx.theme
 	local screen = platform.screen()
 	local inset = screen ~= nil and type(screen.top) == "number" and screen.top or 0
-	local pad = ctx.mobile and theme:space(16) or theme:space(32)
 	local topbar = ctx.mobile and inset or (theme:px(64) + inset)
 	local scroll = app.services.scroll:offset(app:pageKey())
-	local columnLeft = ctx.width - pad - (ctx.contentWidth + column) / 2
+	-- Measured from the left: the content box starts after the sidebar and the page padding, while
+	-- its right edge also gives way to the body's scroll bar.
+	local contentLeft = metrics.sidebarWidth(app, ctx.width) + metrics.pad(app, ctx.width)
+	local columnLeft = contentLeft + (ctx.contentWidth - column) / 2
 	local buttonTop = topbar + theme:space(20) - scroll + (styles.headerHeight - styles.formatHeight) / 2
 	return {
 		x = columnLeft + column - styles.formatWidth,
@@ -664,23 +750,19 @@ local function headerView(styles, ctx, state, column, menuOpen)
 				colour = ctx:color("muted")
 			})
 		})
-	local textColumn = div():style(sty():column():w(styles.headerTextWidth):h(styles.headerHeight):gap(ctx:px(4)):justify("center"))
-		:children({
-			text("YouTube"):style(styles.title),
-			text(ctx.mobile and "Search or paste a link." or "Search for a song or album, or paste a YouTube link."):style(styles.copy)
-		})
 	local header = div():style(sty():row():w(column):h(styles.headerHeight):gap(ctx:px(12)):align("center"):justify("space-between"))
-		:children({ textColumn, formatButton })
+		:children({ text("YouTube"):style(styles.title), formatButton })
 	return header
 end
 
 ---@param styles beat.ytdl.PageStyles
+---@param app beat.App
 ---@param ctx beat.ui.Context
 ---@param service beat.ytdl.DownloadsService?
 ---@param column number
 ---@return wonderland.Element
 ---@return number
-local function searchControlsView(styles, ctx, service, column)
+local function searchControlsView(styles, app, ctx, service, column)
 	local query = service ~= nil and service.search.query or ""
 	local kind = service ~= nil and service.search.kind or "playlist"
 	local loading = service ~= nil and service.search.loading or false
@@ -710,8 +792,17 @@ local function searchControlsView(styles, ctx, service, column)
 		})
 	})
 
+	-- The count gets exactly its measured width, right-aligned in the room beside the tabs.
+	local infoWidth = math.min(styles.toolbarInfoWidth, math.ceil(
+		textWidth.width(app, infoText, styles.toolbarInfoFace) or measure.estimate(infoText, ctx:type("sm"), 0.55)
+	) + ctx:px(2))
+	local infoStyle = styles.toolbarInfo[infoWidth]
+	if infoStyle == nil then
+		infoStyle = ctx:s():w(infoWidth):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis()
+		styles.toolbarInfo[infoWidth] = infoStyle
+	end
 	local toolbar = div():style(styles.toolbar):children({
-		div():style(sty():row():h(styles.tabHeight):gap(ctx:px(6)):align("center")):children({
+		div():style(styles.tabs):children({
 			ui.button(ctx, {
 				label = "Playlists",
 				onClick = { type = "ytdl:kind", custom = true, kind = "playlist" },
@@ -727,7 +818,7 @@ local function searchControlsView(styles, ctx, service, column)
 				width = styles.tabWidth
 			})
 		}),
-		text(infoText):style(styles.toolbarInfo)
+		div():style(styles.toolbarInfoBox):children({ text(infoText):style(infoStyle) })
 	})
 	return div():style(sty():column():w(column):h(styles.searchRowHeight + ctx:px(8) + styles.toolbarHeight):gap(ctx:px(8))):children({
 		searchRow,
@@ -808,18 +899,13 @@ local function searchContentView(styles, app, ctx, service, state, column)
 		local rowChildren = {
 			thumbnailBox(app, service, item.id, styles.resultThumbW, styles.resultThumbH)
 		}
-		local titleWidth = isPlaylist and styles.resultTextWidth or styles.resultVideoTextWidth
-		local titleStyle = sty():w(titleWidth):h(ctx:px(20)):text(ctx:type("base")):weight("semibold"):fg(ctx:color("text")):ellipsis()
-		local subtitleStyle = sty():w(titleWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis()
-		rowChildren[#rowChildren + 1] = div():style(sty():column():w(titleWidth):h(ctx:px(38)):gap(ctx:px(0)):justify("center")):children({
-			text(type(item.title) == "string" and item.title or ""):style(titleStyle),
-			text(subtitle):style(subtitleStyle)
+		rowChildren[#rowChildren + 1] = div():style(isPlaylist and styles.resultText or styles.resultVideoText):children({
+			text(type(item.title) == "string" and item.title or ""):style(isPlaylist and styles.resultTitle or styles.resultVideoTitle),
+			text(subtitle):style(isPlaylist and styles.resultSubtitle or styles.resultVideoSubtitle)
 		})
 		if isPlaylist then
 			local countText = type(item.videoCount) == "number" and byteFormat.count(item.videoCount, "video") or ""
-			rowChildren[#rowChildren + 1] = text(countText):style(
-				sty():w(styles.resultTrailingWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis():justify("end")
-			)
+			rowChildren[#rowChildren + 1] = text(countText):style(styles.resultCount)
 			if not ctx.mobile then
 				rowChildren[#rowChildren + 1] = ui.icon(ctx, {
 					name = "chevronRight",
@@ -933,10 +1019,10 @@ local function previewView(styles, app, ctx, service, preview, state, column)
 		local items = playlist.items or {}
 		local header = div():style(sty():row():w(column):h(styles.previewHeaderHeight):gap(ctx:px(12)):align("center")):children({
 			thumbnailBox(app, service, playlist.id, styles.previewThumbW, styles.previewThumbH),
-			div():style(sty():column():w(styles.previewTextWidth):h(styles.previewHeaderHeight):justify("center")):children({
+			div():style(styles.previewText):children({
 				text(type(playlist.title) == "string" and playlist.title or ""):style(styles.previewTitle),
 				text(type(playlist.channel) == "string" and playlist.channel or ""):style(styles.previewSubtitle),
-				text(byteFormat.count(#items, "video")):style(styles.previewCopy)
+				text(byteFormat.count(#items, "video")):style(styles.previewCount)
 			})
 		})
 		blocks[#blocks + 1] = header
@@ -961,7 +1047,7 @@ local function previewView(styles, app, ctx, service, preview, state, column)
 						text(type(item.title) == "string" and item.title or ""):style(styles.trackTitleMuted),
 						text(type(item.channel) == "string" and item.channel or ""):style(styles.trackSubtitleMuted)
 					}),
-					text(UNPLAYABLE_LABELS[unplayable]):style(styles.trackStatus)
+					div():style(styles.trackStatusBox):children({ (pill(app, ctx, styles, UNPLAYABLE_LABELS[unplayable], "muted")) })
 				})
 			else
 				selectable = selectable + 1
@@ -1095,7 +1181,8 @@ local function downloadsView(styles, app, ctx, service, column)
 			local cancelable = job.status == "queued" or job.status == "starting" or job.status == "downloading"
 			local finished = job.status == "done" or job.status == "cancelled" or job.status == "error"
 			local detailText = job.detail or ""
-			if detailText == job.statusText then detailText = "" end
+			-- The format a queued video will use is not worth a line of its own.
+			if detailText == job.statusText or detailText == formatmenu.names[job.container] then detailText = "" end
 			local detailLines = 1
 			local detailWidth = column - panelPad * 2
 			local detailStyle = styles.jobDetail
@@ -1105,16 +1192,19 @@ local function downloadsView(styles, app, ctx, service, column)
 			end
 			local detailHeight = detailText ~= "" and styles.detailLineHeight * detailLines or 0
 
-			local statusStyle = styles.jobStatus
+			local statusStyle = styles.jobStatus.muted
 			if job.status == "done" then
-				statusStyle = styles.jobStatusDone
+				statusStyle = styles.jobStatus.success
 			elseif job.status == "error" then
-				statusStyle = styles.jobStatusError
+				statusStyle = styles.jobStatus.danger
 			end
+			-- The status takes the room its text needs, and the title the rest of the line.
+			local statusWidth = math.ceil(
+				textWidth.width(app, job.statusText, statusStyle) or measure.estimate(job.statusText, styles.detailSize, 0.55)
+			)
 			local statusChildren = { text(job.statusText):style(statusStyle) }
-			local statusRowStyle = styles.jobStatusRow
 			if cancelable then
-				statusRowStyle = styles.jobStatusRowCancel
+				statusWidth += styles.jobStatusGap + styles.jobCancelWidth
 				statusChildren[#statusChildren + 1] = ui.button(ctx, {
 					label = "Cancel",
 					onClick = job.cancelMessage,
@@ -1123,44 +1213,96 @@ local function downloadsView(styles, app, ctx, service, column)
 					width = styles.jobCancelWidth
 				})
 			elseif finished then
-				statusRowStyle = styles.jobStatusRowDismiss
+				statusWidth += styles.jobStatusGap + styles.jobDismissSize
 				statusChildren[#statusChildren + 1] = ui.iconButton(ctx, {
 					name = "close",
 					size = styles.jobDismissSize,
 					onClick = job.dismissMessage
 				})
 			end
+			local statusRowStyle = styles.jobStatusRow[statusWidth]
+			if statusRowStyle == nil then
+				statusRowStyle = sty():row():w(statusWidth):h(styles.jobTopHeight):gap(styles.jobStatusGap):align("center"):justify("end")
+				styles.jobStatusRow[statusWidth] = statusRowStyle
+			end
 			local statusRow = div():style(statusRowStyle):children(statusChildren)
-			local label = job.label
-			if job.resumed == true then label = label .. " · resumed" end
-			local top = div():style(
-				sty():row():w(column - panelPad * 2):h(styles.jobTopHeight):gap(panelGap):align("center"):justify("space-between")
-			):children({
-				text(label):style(styles.jobLabel),
+			local titleWidth = math.max(ctx:px(60), detailWidth - statusWidth - panelGap)
+			local titleStyle = styles.jobTitle[titleWidth]
+			if titleStyle == nil then
+				titleStyle = ctx:s():w(titleWidth):text(ctx:type("base")):weight("semibold"):fg(ctx:color("text")):ellipsis()
+				styles.jobTitle[titleWidth] = titleStyle
+			end
+			-- The title alone, with where it came from on a line of its own: the label joins the
+			-- artist and title, which the card lays out instead.
+			local title = job.title ~= nil and job.title ~= "" and job.title or job.label
+			local source = job.author
+			if source == nil or source == "" then source = job.artist end
+			-- A video queued from a search result has no metadata until its worker starts; the
+			-- result it came from already knows its title and channel.
+			if (job.title == nil or job.title == "") and job.videoId ~= nil and service ~= nil then
+				for _, item in ipairs(service.search.items) do
+					if item.id == job.videoId then
+						if type(item.title) == "string" and item.title ~= "" then title = item.title end
+						if (source == nil or source == "") and type(item.channel) == "string" then source = item.channel end
+						break
+					end
+				end
+			end
+			local top = div():style(styles.jobTopRow):children({
+				text(title):style(titleStyle),
 				statusRow
 			})
 
-			local panelChildren = { top }
-			local contentHeight = styles.jobTopHeight
+			local head = top
+			local headHeight = styles.jobTopHeight
+			if source == title then source = nil end
+			if (source ~= nil and source ~= "") or job.resumed == true then
+				local sourceChildren = {}
+				local sourceWidth = detailWidth
+				if job.resumed == true then
+					local badge, badgeWidth = pill(app, ctx, styles, "Resumed", "muted")
+					sourceWidth -= badgeWidth + ctx:px(8)
+					sourceChildren[2] = badge
+				end
+				sourceChildren[1] = text(source or ""):style(
+					faceOfWidth(ctx, styles.jobSource, math.max(0, sourceWidth), "muted", styles.detailSize)
+				)
+				headHeight += styles.detailLineHeight
+				head = div():style(sty():column():w(detailWidth):h(headHeight)):children({
+					top,
+					div():style(styles.jobSourceRow):children(sourceChildren)
+				})
+			end
+			local panelChildren = { head }
+			local contentHeight = headHeight
 			if detailHeight > 0 then
 				panelChildren[#panelChildren + 1] = text(detailText):style(detailStyle)
 				contentHeight += panelGap + detailHeight
 			end
 			local problems = job.problems
 			if problems ~= nil then
-				local lines = {}
+				local rows = {}
+				local rowsHeight = 0
 				for problemAt, problem in ipairs(problems) do
 					if problemAt > PROBLEM_LINES then break end
 					local failed = problem.kind == "failed"
-					local line = (failed and "Failed: " or "Skipped: ") .. problem.title .. " — " .. problem.reason
-					lines[#lines + 1] = text(line):style(failed and styles.jobProblemFailed or styles.jobProblemSkipped)
+					local reason, reasonWidth = pill(app, ctx, styles, reasonLabel(problem.reason), failed and "danger" or "muted")
+					local markerGap = ctx:px(10)
+					local titleWidth = math.max(0, detailWidth - ctx:px(8) - reasonWidth - markerGap * 2)
+					rows[#rows + 1] = div():style(styles.problemRow):children({
+						div():style(failed and styles.problemMarkerFailed or styles.problemMarkerSkipped),
+						text(problem.title):style(faceOfWidth(ctx, styles.problemTitle, titleWidth, "text", styles.detailSize)),
+						reason
+					})
+					rowsHeight += styles.problemRowHeight
 				end
 				if #problems > PROBLEM_LINES then
-					lines[#lines + 1] = text("and " .. tostring(#problems - PROBLEM_LINES) .. " more"):style(styles.jobProblemSkipped)
+					rows[#rows + 1] = text(tostring(#problems - PROBLEM_LINES) .. " more"):style(styles.problemMore)
+					rowsHeight += styles.detailLineHeight
 				end
-				local listHeight = styles.detailLineHeight * #lines
-				panelChildren[#panelChildren + 1] = div():style(sty():column():w(detailWidth):h(listHeight)):children(lines)
-				contentHeight += panelGap + listHeight
+				rowsHeight += styles.problemGap * (#rows - 1)
+				panelChildren[#panelChildren + 1] = div():style(sty():column():w(detailWidth):h(rowsHeight):gap(styles.problemGap)):children(rows)
+				contentHeight += panelGap + rowsHeight
 			end
 
 			local barValue
@@ -1283,7 +1425,7 @@ function page.view(app, pageInstance, window)
 
 	state.formatAnchor = formatAnchor(app, ctx, styles, column)
 	add(headerView(styles, ctx, state, column, app:overlay("ytdl:formatMenu") ~= nil), styles.headerHeight)
-	local controls, controlsHeight = searchControlsView(styles, ctx, service, column)
+	local controls, controlsHeight = searchControlsView(styles, app, ctx, service, column)
 	add(controls, controlsHeight)
 
 	local content, contentHeight
