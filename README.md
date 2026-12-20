@@ -1,6 +1,6 @@
 # beat-ytdl
 
-A [beat](https://github.com/bycruz/beat) plugin that searches YouTube, previews playlists and downloads audio from them into your beat library. It uses [`yt`](https://github.com/beat-player/yt) (QuickJS for YouTube's player challenges, libcurl for the transfer) on worker threads; downloaded tracks carry title, artist, album, album artist, track number and count, date, comment and an embedded square cover, and finished albums can be tagged from MusicBrainz.
+A [beat](https://github.com/beat-player/beat) plugin that searches YouTube, previews playlists and downloads audio from them into your beat library. It uses [`yt`](https://github.com/beat-player/yt) (QuickJS for YouTube's player challenges, libcurl for the transfer) on worker threads; downloaded tracks carry title, artist, album, album artist, track number and count, date, comment and an embedded square cover, and finished albums can be tagged from MusicBrainz.
 
 ## Install
 
