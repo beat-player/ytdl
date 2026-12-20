@@ -67,7 +67,7 @@ local worker = {}
 ---@field close fun(self: beat.ytdl.Downloader)
 
 ---@class beat.ytdl.YtModule
----@field new fun(opts: { cacheDir: string? }): beat.ytdl.Downloader
+---@field new fun(opts: { cacheDir: string?, tempDir: string? }): beat.ytdl.Downloader
 ---@field bestAudio fun(info: beat.ytdl.YtInfo, container: string?): beat.ytdl.YtFormat?
 ---@field thumbnail (fun(url: string, path: string): boolean?, string?)?
 
@@ -328,16 +328,25 @@ local function moveFile(fs, from, to)
 	return true, nil
 end
 
+--- Where yt downloads raw streams before remuxing them: the plugin's private cache, because
+--- Android's scoped storage refuses a `.webm` (a video type) in a shared Music folder.
+---@param cacheDir string
+---@return string
+local function partialDir(cacheDir)
+	return path.join(cacheDir, "partial")
+end
+
 --- Deletes the hidden download, remux and tag-write temp files for one target path.
 ---@param fs beat.ytdl.FsModule
 ---@param finalPath string
 ---@param container "webm"|"m4a"
-local function discardTemps(fs, finalPath, container)
+---@param cacheDir string
+local function discardTemps(fs, finalPath, container, cacheDir)
 	local tempPath = naming.partialPath(finalPath)
 	local rawExt = container == "m4a" and ".m4a" or ".webm"
 	pcall(fs.delete, tempPath)
 	pcall(fs.delete, naming.partialPath(tempPath))
-	pcall(fs.delete, naming.rawDownloadPath(tempPath, rawExt))
+	pcall(fs.delete, path.join(partialDir(cacheDir), path.basename(naming.rawDownloadPath(tempPath, rawExt))))
 	pcall(fs.delete, naming.tagWritePath(tempPath))
 end
 
@@ -468,7 +477,7 @@ local function performVideo(job, send, cancelled, yt, downloader, fs, hooks)
 	local ok, downloadOk, downloadErr = pcall(downloader.download, downloader, format, tempPath, onProgress)
 	if not ok then
 		collectgarbage("collect")
-		discardTemps(fs, outPath, container)
+		discardTemps(fs, outPath, container, job.cacheDir)
 		if downloadOk == CANCELLED then
 			send({ kind = "cancelled", id = job.id })
 		else
@@ -477,7 +486,7 @@ local function performVideo(job, send, cancelled, yt, downloader, fs, hooks)
 		return
 	end
 	if not downloadOk then
-		discardTemps(fs, outPath, container)
+		discardTemps(fs, outPath, container, job.cacheDir)
 		send({ kind = "error", id = job.id, message = downloadErr or "the download failed" })
 		return
 	end
@@ -485,20 +494,20 @@ local function performVideo(job, send, cancelled, yt, downloader, fs, hooks)
 
 	if cancelled() then
 		collectgarbage("collect")
-		discardTemps(fs, outPath, container)
+		discardTemps(fs, outPath, container, job.cacheDir)
 		send({ kind = "cancelled", id = job.id })
 		return
 	end
 
 	local tagged, tagErr = writeFileTags(tempPath, changes, hooks)
 	if not tagged then
-		discardTemps(fs, outPath, container)
+		discardTemps(fs, outPath, container, job.cacheDir)
 		send({ kind = "error", id = job.id, message = tagErr or "could not write the tags" })
 		return
 	end
 	local moved, moveErr = moveFile(fs, tempPath, outPath)
 	if not moved then
-		discardTemps(fs, outPath, container)
+		discardTemps(fs, outPath, container, job.cacheDir)
 		send({ kind = "error", id = job.id, message = moveErr or "could not finish the download" })
 		return
 	end
@@ -710,7 +719,7 @@ local function performPlaylist(job, send, cancelled, yt, downloader, fs, hooks)
 				local ok, downloadOk, downloadErr = pcall(downloader.download, downloader, format, tempPath, onProgress)
 				if not ok then
 					collectgarbage("collect")
-					discardTemps(fs, outPath, container)
+					discardTemps(fs, outPath, container, job.cacheDir)
 					if downloadOk == CANCELLED then
 						send({ kind = "cancelled", id = job.id })
 					else
@@ -719,7 +728,7 @@ local function performPlaylist(job, send, cancelled, yt, downloader, fs, hooks)
 					return
 				end
 				if not downloadOk then
-					discardTemps(fs, outPath, container)
+					discardTemps(fs, outPath, container, job.cacheDir)
 					fail("Track " .. tostring(trackNumber) .. ": " .. (downloadErr or "the download failed"))
 					return
 				end
@@ -728,20 +737,20 @@ local function performPlaylist(job, send, cancelled, yt, downloader, fs, hooks)
 				end
 				if cancelled() then
 					collectgarbage("collect")
-					discardTemps(fs, outPath, container)
+					discardTemps(fs, outPath, container, job.cacheDir)
 					send({ kind = "cancelled", id = job.id })
 					return
 				end
 
 				local tagged, tagErr = writeFileTags(tempPath, changes, hooks)
 				if not tagged then
-					discardTemps(fs, outPath, container)
+					discardTemps(fs, outPath, container, job.cacheDir)
 					fail("Track " .. tostring(trackNumber) .. ": " .. (tagErr or "could not write the tags"))
 					return
 				end
 				local moved, moveErr = moveFile(fs, tempPath, outPath)
 				if not moved then
-					discardTemps(fs, outPath, container)
+					discardTemps(fs, outPath, container, job.cacheDir)
 					fail("Track " .. tostring(trackNumber) .. ": " .. (moveErr or "could not finish the download"))
 					return
 				end
@@ -790,7 +799,7 @@ function worker.perform(job, send, cancelled, yt, fs, hooks)
 		send({ kind = "cancelled", id = job.id })
 		return
 	end
-	local downloader = yt.new({ cacheDir = job.cacheDir })
+	local downloader = yt.new({ cacheDir = job.cacheDir, tempDir = partialDir(job.cacheDir) })
 	if job.kind == "playlist" or job.playlist == true then
 		performPlaylist(job, send, cancelled, yt, downloader, fs, hooks)
 	else
@@ -838,7 +847,7 @@ end
 function worker.performSearch(job, yt, cancelled)
 	cancelled = cancelled or function() return false end
 	if cancelled() then return nil, "cancelled" end
-	local downloader = yt.new({ cacheDir = job.cacheDir })
+	local downloader = yt.new({ cacheDir = job.cacheDir, tempDir = partialDir(job.cacheDir) })
 	local search = downloader.search
 	if search == nil then
 		pcall(downloader.close, downloader)
@@ -911,7 +920,7 @@ end
 ---@return beat.ytdl.Playlist?
 ---@return string?
 function worker.performPlaylistFetch(job, yt)
-	local downloader = yt.new({ cacheDir = job.cacheDir })
+	local downloader = yt.new({ cacheDir = job.cacheDir, tempDir = partialDir(job.cacheDir) })
 	local playlist = downloader.playlist
 	if playlist == nil then
 		pcall(downloader.close, downloader)
@@ -940,7 +949,7 @@ function worker.performThumbnails(job, yt, fs)
 			else
 				pcall(fs.mkdirAll, path.dirname(item.path))
 				if downloader == nil and type(yt.thumbnail) ~= "function" then
-					downloader = yt.new({ cacheDir = job.cacheDir })
+					downloader = yt.new({ cacheDir = job.cacheDir, tempDir = partialDir(job.cacheDir) })
 				end
 				ok = saveThumbnail(yt, downloader, item.url, item.path)
 			end

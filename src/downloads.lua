@@ -634,6 +634,8 @@ local function restoreQueue(self)
 	local text = fs.read(file)
 	if type(text) ~= "string" then return false end
 	self.queueSaved = text
+	-- Raw streams of downloads a crash interrupted wait in the private folder yt downloads into.
+	removeFolderTemps(path.join(self.cacheDir, "partial"))
 	local restored = false
 	for line in text:gmatch("[^\r\n]+") do
 		if line ~= QUEUE_HEADER then
