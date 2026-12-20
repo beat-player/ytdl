@@ -28,7 +28,7 @@ Open **Downloads** in the sidebar.
 - **Preview**: click a playlist to see its tracks, with a checkbox per track, **Select all** / **Clear selection**, and **Download album**. Tracks are downloaded in playlist order.
 - **Paste links**: paste one or more YouTube video or playlist links (separated by spaces, commas or new lines) into the field. A video link downloads that video; a playlist link opens its preview.
 - **Format**: the dropdown beside the header chooses **AAC (m4a)** or **Opus (.opus)** for new downloads. It opens as a floating menu over the page and closes when you pick an option or press outside it.
-- **Queue**: each job shows progress, the current track, Cancel while running, and wrapped errors. Finished downloads are added to the beat library; finished albums show **Match on MusicBrainz** (when the MusicBrainz plugin is loaded) and **Open album**.
+- **Queue**: each job shows progress, the current track, Cancel while running, and wrapped errors. Finished, failed and cancelled cards have a close button that removes just that card; **Clear finished** removes all of them. Finished downloads are added to the beat library; finished albums show **Match on MusicBrainz** (when the MusicBrainz plugin is loaded) and **Open album**.
 
 The tags written to each file are:
 

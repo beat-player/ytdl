@@ -94,6 +94,11 @@ local searchRules = require("beat-ytdl.search")
 ---@field custom true
 ---@field id number
 
+---@class beat.ytdl.DismissMessage: beat.MessageFields
+---@field type "ytdl:dismiss"
+---@field custom true
+---@field id number
+
 ---@class beat.ytdl.ClearMessage: beat.MessageFields
 ---@field type "ytdl:clear"
 ---@field custom true
@@ -175,6 +180,7 @@ local searchRules = require("beat-ytdl.search")
 ---@field albumArtist string?
 ---@field tagChanges treble.TagChanges?
 ---@field cancelMessage beat.ytdl.CancelMessage
+---@field dismissMessage beat.ytdl.DismissMessage
 ---@field events threading.Channel
 ---@field cancel threading.Channel
 ---@field eventAddress string
@@ -262,6 +268,12 @@ end
 ---@return message is beat.ytdl.CancelMessage
 local function isCancel(message)
 	return message.type == "ytdl:cancel"
+end
+
+---@param message beat.AnyMessage
+---@return message is beat.ytdl.DismissMessage
+local function isDismiss(message)
+	return message.type == "ytdl:dismiss"
 end
 
 ---@param message beat.AnyMessage
@@ -959,6 +971,8 @@ function Service:enqueue(input, formatValue)
 		local cancel = threading.channel()
 		---@type beat.ytdl.CancelMessage
 		local cancelMessage = { type = "ytdl:cancel", custom = true, id = id }
+		---@type beat.ytdl.DismissMessage
+		local dismissMessage = { type = "ytdl:dismiss", custom = true, id = id }
 		---@type beat.ytdl.DownloadStatus
 		local job = {
 			id = id,
@@ -983,6 +997,7 @@ function Service:enqueue(input, formatValue)
 			coverWrite = coverWrite,
 			cropCover = cropCover,
 			cancelMessage = cancelMessage,
+			dismissMessage = dismissMessage,
 			events = events,
 			cancel = cancel,
 			eventAddress = events:address(),
@@ -1044,6 +1059,8 @@ function Service:downloadPlaylist(formatValue)
 	local cancel = threading.channel()
 	---@type beat.ytdl.CancelMessage
 	local cancelMessage = { type = "ytdl:cancel", custom = true, id = id }
+	---@type beat.ytdl.DismissMessage
+	local dismissMessage = { type = "ytdl:dismiss", custom = true, id = id }
 	---@type beat.ytdl.PlaylistInfo
 	local playlistInfo = {
 		id = playlist.id,
@@ -1081,6 +1098,7 @@ function Service:downloadPlaylist(formatValue)
 		coverWrite = coverWrite,
 		cropCover = cropCover,
 		cancelMessage = cancelMessage,
+		dismissMessage = dismissMessage,
 		events = events,
 		cancel = cancel,
 		eventAddress = events:address(),
@@ -1131,6 +1149,21 @@ function Service:clearFinished()
 	end
 	self.jobs = kept
 	self.dirty = true
+end
+
+---@param id number
+function Service:dismissJob(id)
+	for at = #self.jobs, 1, -1 do
+		local job = self.jobs[at]
+		if job.id == id then
+			local finished = job.status == "done" or job.status == "cancelled" or job.status == "error"
+			if finished then
+				table.remove(self.jobs, at)
+				self.dirty = true
+			end
+			return
+		end
+	end
 end
 
 ---@param albumId number
@@ -1572,6 +1605,12 @@ end
 
 ---@param self beat.ytdl.DownloadsService
 ---@param message beat.AnyMessage
+local function onDismiss(self, message)
+	if isDismiss(message) then self:dismissJob(message.id) end
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param message beat.AnyMessage
 local function onClear(self, message)
 	if isClear(message) then self:clearFinished() end
 end
@@ -1595,6 +1634,7 @@ Downloads.on = {
 	["ytdl:downloadPlaylist"] = onDownloadPlaylist,
 	["ytdl:enqueue"] = onEnqueue,
 	["ytdl:cancel"] = onCancel,
+	["ytdl:dismiss"] = onDismiss,
 	["ytdl:clear"] = onClear,
 	["ytdl:matchAlbum"] = onMatchAlbum
 }

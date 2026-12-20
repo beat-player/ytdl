@@ -168,6 +168,10 @@ end
 ---@field jobStatusAreaWidth number
 ---@field jobStatusWidth number
 ---@field jobCancelWidth number
+---@field jobDismissSize number
+---@field jobStatusRow wonderland.StyleBuilder
+---@field jobStatusRowCancel wonderland.StyleBuilder
+---@field jobStatusRowDismiss wonderland.StyleBuilder
 ---@field jobLabel wonderland.StyleBuilder
 ---@field jobStatus wonderland.StyleBuilder
 ---@field jobStatusDone wonderland.StyleBuilder
@@ -176,9 +180,6 @@ end
 ---@field jobDetailError wonderland.StyleBuilder
 ---@field jobActionsHeight number
 ---@field jobActions wonderland.StyleBuilder
----@field jobAlbumWidth number
----@field jobAlbum wonderland.StyleBuilder
----@field jobButtonsWidth number
 ---@field jobMatchWidth number
 ---@field jobOpenWidth number
 
@@ -242,7 +243,8 @@ local function buildStyles(ctx, column, mobile)
 
 	local trackRowHeight = ctx:px(52)
 	local trackPad = ctx:px(6)
-	local trackInner = column - listPad * 2 - trackPad * 2
+	local trackRowWidth = column - listPad * 2
+	local trackInner = trackRowWidth - trackPad * 2
 	local trackGap = ctx:px(8)
 	local trackCheckboxSize = ctx:px(20)
 	local trackCheckboxTarget = ctx:px(30)
@@ -270,15 +272,18 @@ local function buildStyles(ctx, column, mobile)
 	local jobPanelGap = ctx:px(8)
 	local jobInner = column - jobPanelPad * 2
 	local jobTopHeight = ctx:px(24)
-	local statusWidth = ctx:px(86)
+	local statusWidth = ctx:px(120)
 	local jobCancelWidth = ctx:px(78)
-	local jobStatusAreaWidth = statusWidth + ctx:px(8) + jobCancelWidth
+	local jobDismissSize = ctx:px(24)
+	local statusGap = ctx:px(8)
+	local jobStatusAreaWidth = statusWidth + statusGap + jobCancelWidth
 	local jobLabelWidth = math.max(ctx:px(80), jobInner - jobStatusAreaWidth - jobPanelGap)
 	local jobActionsHeight = ctx:px(30)
 	local jobMatchWidth = ctx:px(178)
 	local jobOpenWidth = ctx:px(98)
-	local jobButtonsWidth = jobMatchWidth + ctx:px(8) + jobOpenWidth
-	local jobAlbumWidth = math.max(ctx:px(60), jobInner - jobButtonsWidth - jobPanelGap)
+	local function statusRowStyle(width)
+		return sty():row():w(width):h(ctx:px(24)):gap(statusGap):align("center"):justify("end")
+	end
 
 	return {
 		gap = gap,
@@ -344,10 +349,10 @@ local function buildStyles(ctx, column, mobile)
 		previewCopy = ctx:s():w(previewTextWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("faint")):ellipsis(),
 		trackRowHeight = trackRowHeight,
 		trackRow = sty()
-			:row():w(trackInner):h(trackRowHeight):pad(0, trackPad, 0, trackPad):gap(trackGap):align("center")
+			:row():w(trackRowWidth):h(trackRowHeight):pad(0, trackPad, 0, trackPad):gap(trackGap):align("center")
 			:radius(ctx:radius("sm")),
 		trackRowHover = sty()
-			:row():w(trackInner):h(trackRowHeight):pad(0, trackPad, 0, trackPad):gap(trackGap):align("center")
+			:row():w(trackRowWidth):h(trackRowHeight):pad(0, trackPad, 0, trackPad):gap(trackGap):align("center")
 			:radius(ctx:radius("sm")):bg(ctx:color("hover")),
 		trackCheckboxSize = trackCheckboxSize,
 		trackCheckboxTarget = trackCheckboxTarget,
@@ -386,6 +391,10 @@ local function buildStyles(ctx, column, mobile)
 		jobStatusAreaWidth = jobStatusAreaWidth,
 		jobStatusWidth = statusWidth,
 		jobCancelWidth = jobCancelWidth,
+		jobDismissSize = jobDismissSize,
+		jobStatusRow = statusRowStyle(statusWidth),
+		jobStatusRowCancel = statusRowStyle(statusWidth + statusGap + jobCancelWidth),
+		jobStatusRowDismiss = statusRowStyle(statusWidth + statusGap + jobDismissSize),
 		jobLabel = ctx:s():w(jobLabelWidth):h(ctx:px(22)):text(ctx:type("base")):weight("semibold"):fg(ctx:color("text")):ellipsis(),
 		jobStatus = ctx:s():w(statusWidth):h(ctx:px(18)):text(ctx:type("xs")):fg(ctx:color("muted")):ellipsis():justify("end"),
 		jobStatusDone = ctx:s():w(statusWidth):h(ctx:px(18)):text(ctx:type("xs")):fg(ctx:color("success")):ellipsis():justify("end"),
@@ -393,10 +402,7 @@ local function buildStyles(ctx, column, mobile)
 		jobDetail = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("muted")):ellipsis(),
 		jobDetailError = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("danger")),
 		jobActionsHeight = jobActionsHeight,
-		jobActions = sty():row():w(jobInner):h(jobActionsHeight):gap(ctx:px(8)):align("center"):justify("space-between"),
-		jobAlbumWidth = jobAlbumWidth,
-		jobAlbum = ctx:s():w(jobAlbumWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis(),
-		jobButtonsWidth = jobButtonsWidth,
+		jobActions = sty():row():w(jobInner):h(jobActionsHeight):gap(ctx:px(8)):align("center"):justify("end"),
 		jobMatchWidth = jobMatchWidth,
 		jobOpenWidth = jobOpenWidth
 	}
@@ -706,6 +712,15 @@ local function messageBox(styles, ctx, column, color, value)
 end
 
 ---@param styles beat.ytdl.PageStyles
+---@return wonderland.Element
+---@return number
+local function emptyResults(styles)
+	return div():style(styles.emptyBox):children({
+		text("No results yet"):style(styles.emptyText)
+	}), styles.emptyHeight
+end
+
+---@param styles beat.ytdl.PageStyles
 ---@param app beat.App
 ---@param ctx beat.ui.Context
 ---@param service beat.ytdl.DownloadsService?
@@ -716,8 +731,7 @@ end
 local function searchContentView(styles, app, ctx, service, state, column)
 	local search = service ~= nil and service.search or nil
 	if search == nil then
-		return messageBox(styles, ctx, column, "faint",
-			"Search for a song, album or artist, or paste a YouTube link."), styles.messageBoxPad * 2 + styles.detailLineHeight
+		return emptyResults(styles)
 	end
 	if search.error ~= nil then
 		return messageBox(styles, ctx, column, "danger", search.error)
@@ -728,9 +742,7 @@ local function searchContentView(styles, app, ctx, service, state, column)
 	end
 	if #search.items == 0 then
 		if search.query == "" then
-			return messageBox(styles, ctx, column, "faint",
-				"Search for a song, album or artist, or paste a YouTube link."),
-				styles.messageBoxPad * 2 + styles.detailLineHeight
+			return emptyResults(styles)
 		end
 		return messageBox(styles, ctx, column, "muted", "No results for “" .. search.query .. "”."),
 			styles.messageBoxPad * 2 + styles.detailLineHeight
@@ -999,7 +1011,9 @@ local function downloadsView(styles, app, ctx, service, column)
 		for at = #jobs, 1, -1 do
 			local job = jobs[at]
 			local cancelable = job.status == "queued" or job.status == "starting" or job.status == "downloading"
+			local finished = job.status == "done" or job.status == "cancelled" or job.status == "error"
 			local detailText = job.detail or ""
+			if detailText == job.statusText then detailText = "" end
 			local detailLines = 1
 			local detailWidth = column - panelPad * 2
 			local detailStyle = styles.jobDetail
@@ -1015,18 +1029,26 @@ local function downloadsView(styles, app, ctx, service, column)
 			elseif job.status == "error" then
 				statusStyle = styles.jobStatusError
 			end
-			local statusRow = div():style(
-				sty():row():w(styles.jobStatusAreaWidth):h(ctx:px(22)):gap(ctx:px(8)):align("center"):justify("end")
-			):children({
-				text(job.statusText):style(statusStyle),
-				cancelable and ui.button(ctx, {
+			local statusChildren = { text(job.statusText):style(statusStyle) }
+			local statusRowStyle = styles.jobStatusRow
+			if cancelable then
+				statusRowStyle = styles.jobStatusRowCancel
+				statusChildren[#statusChildren + 1] = ui.button(ctx, {
 					label = "Cancel",
 					onClick = job.cancelMessage,
 					variant = "quiet",
 					height = ctx:px(24),
 					width = styles.jobCancelWidth
-				}) or div()
-			})
+				})
+			elseif finished then
+				statusRowStyle = styles.jobStatusRowDismiss
+				statusChildren[#statusChildren + 1] = ui.iconButton(ctx, {
+					name = "close",
+					size = styles.jobDismissSize,
+					onClick = job.dismissMessage
+				})
+			end
+			local statusRow = div():style(statusRowStyle):children(statusChildren)
 			local top = div():style(
 				sty():row():w(column - panelPad * 2):h(styles.jobTopHeight):gap(panelGap):align("center"):justify("space-between")
 			):children({
@@ -1068,10 +1090,6 @@ local function downloadsView(styles, app, ctx, service, column)
 			contentHeight += panelGap + ctx:px(4)
 
 			if job.status == "done" and job.albumId ~= nil then
-				local albumText = job.albumTitle ~= nil and job.albumTitle or ""
-				if job.albumArtist ~= nil and job.albumArtist ~= "" then
-					albumText = albumText ~= "" and (albumText .. " · " .. job.albumArtist) or job.albumArtist
-				end
 				local buttons = {}
 				if hasBrainz then
 					buttons[#buttons + 1] = ui.button(ctx, {
@@ -1088,12 +1106,7 @@ local function downloadsView(styles, app, ctx, service, column)
 					height = ctx:px(28),
 					width = styles.jobOpenWidth
 				})
-				local actions = div():style(styles.jobActions):children({
-					text(albumText):style(styles.jobAlbum),
-					div():style(
-						sty():row():h(styles.jobActionsHeight):gap(ctx:px(8)):align("center"):justify("end")
-					):children(buttons)
-				})
+				local actions = div():style(styles.jobActions):children(buttons)
 				panelChildren[#panelChildren + 1] = actions
 				contentHeight += panelGap + styles.jobActionsHeight
 			end
