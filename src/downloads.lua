@@ -15,6 +15,8 @@ local meta = require("beat-ytdl.meta")
 local url = require("beat-ytdl.url")
 local byteFormat = require("beat-ytdl.format")
 local searchRules = require("beat-ytdl.search")
+local downloadIndex = require("beat-ytdl.index")
+local log = require("beat.log")
 
 ---@class beat.ytdl.UrlMessage: beat.MessageFields
 ---@field type "ytdl:url"
@@ -123,7 +125,7 @@ local searchRules = require("beat-ytdl.search")
 ---@field loading boolean
 ---@field error string?
 ---@field token number
----@field handle threading.PoolHandle?
+---@field handle beat.ytdl.Handle?
 ---@field cancel threading.Channel?
 ---@field jobToken number?
 ---@field queuedJob beat.ytdl.SearchRequest?
@@ -146,6 +148,51 @@ local searchRules = require("beat-ytdl.search")
 ---@field url string
 ---@field path string
 ---@field state "loading"|"done"|"failed"
+
+---@class beat.ytdl.TrackTask
+---@field at number
+---@field item beat.ytdl.PlaylistItem
+---@field number number
+---@field status "queued"|"running"|"done"|"failed"|"skipped"|"cancelled"
+---@field handle beat.ytdl.Handle?
+---@field poolEntry beat.ytdl.PoolEntry?
+---@field events threading.Channel?
+---@field cancel threading.Channel?
+---@field eventAddress string?
+---@field cancelAddress string?
+---@field received number?
+---@field total number?
+---@field title string?
+---@field artist string?
+---@field rateRetried boolean? # Already retried once after a rate limit
+---@field retryAt number?
+---@field terminalEvent "done"|"error"|"skipped"|"cancelled"|nil
+---@field errorMessage string?
+---@field errorKind beat.ytdl.ErrorKind?
+---@field reason string? # Why a failed or skipped track did not download, short enough for the card
+---@field track beat.ytdl.DownloadedTrack?
+---@field skipped boolean? # Already in the library, so not downloaded again
+---@field cancelRequested boolean?
+
+---@class beat.ytdl.TrackProblem
+---@field kind "failed"|"skipped"
+---@field title string
+---@field reason string
+
+-- The two things the service asks of a worker pool and a job on it. A threading pool is wrapped
+-- into these, and the tests hand in a pool whose jobs they run by hand.
+---@class beat.ytdl.Pool
+---@field run fun(self: beat.ytdl.Pool, job: table): beat.ytdl.Handle? # nil while every worker is busy
+---@field close fun(self: beat.ytdl.Pool)
+
+---@class beat.ytdl.Handle
+---@field done fun(self: beat.ytdl.Handle): boolean
+---@field join fun(self: beat.ytdl.Handle): ...
+
+---@class beat.ytdl.PoolEntry
+---@field pool beat.ytdl.Pool
+---@field size number
+---@field active number
 
 ---@class beat.ytdl.DownloadStatus
 ---@field id number
@@ -171,6 +218,7 @@ local searchRules = require("beat-ytdl.search")
 ---@field tracks beat.ytdl.DownloadedTrack[]?
 ---@field path string?
 ---@field dir string
+---@field baseDir string
 ---@field cacheDir string
 ---@field subfolder string
 ---@field coverWrite boolean
@@ -193,7 +241,23 @@ local searchRules = require("beat-ytdl.search")
 ---@field cancel threading.Channel
 ---@field eventAddress string
 ---@field cancelAddress string
----@field handle threading.PoolHandle?
+---@field handle beat.ytdl.Handle?
+---@field poolEntry beat.ytdl.PoolEntry?
+---@field prepHandle beat.ytdl.Handle?
+---@field prepPoolEntry beat.ytdl.PoolEntry?
+---@field prepared boolean?
+---@field tasks beat.ytdl.TrackTask[]?
+---@field taskTotal number?
+---@field doneCount number?
+---@field fraction number?
+---@field failureMessage string?
+---@field retryAt number?
+---@field rateRetried boolean?
+---@field pendingRetry string?
+---@field retried boolean? # The automatic second pass over failed tracks has started
+---@field problems beat.ytdl.TrackProblem[]? # Failed and skipped tracks of a finished album
+---@field restricted table<string, boolean>? # Video ids skipped as age-restricted, not retried
+---@field downloaded number? # Tracks on disk when the album finished
 
 -- Jobs whose worker was still alive when the service shut down. Their channels must outlive the
 -- worker's attach, so they are kept until the process ends rather than finalized by the collector.
@@ -222,13 +286,28 @@ local abandonedChannels = {}
 ---@field search beat.ytdl.SearchState
 ---@field preview beat.ytdl.PreviewState?
 ---@field previewToken number
----@field previewHandle threading.PoolHandle?
+---@field previewHandle beat.ytdl.Handle?
 ---@field previewJobToken number?
----@field pools table<string, threading.Pool>
+---@field pools table<string, beat.ytdl.Pool>
+---@field downloadPool beat.ytdl.PoolEntry?
+---@field downloadDraining beat.ytdl.PoolEntry[]
+---@field poolFactory (fun(count: number, fn: function): beat.ytdl.Pool)? # Tests run jobs on a pool of their own
+---@field index beat.ytdl.DownloadIndex
+---@field rateLimited boolean
+---@field pauseUntil number?
+---@field rateLimitPause number
+---@field activeTracks number
+---@field clock number # The time of the latest step, for work scheduled outside one
+---@field progressPending boolean # Progress arrived that the screen has not been asked to show
+---@field progressAt number? # When the screen was last asked to show progress
+---@field availability table<string, beat.ytdl.ErrorKind|"ok"> # Playability of previewed videos
+---@field probeQueue string[] # Previewed video ids waiting for a playability check
+---@field probeHandle beat.ytdl.Handle?
+---@field probeInflight string[]?
 ---@field thumbs table<string, beat.ytdl.ThumbEntry>
 ---@field thumbQueue { key: string, url: string, path: string }[]
 ---@field thumbInflight { key: string, url: string, path: string }[]?
----@field thumbHandle threading.PoolHandle?
+---@field thumbHandle beat.ytdl.Handle?
 local Service = {}
 Service.__index = Service
 
@@ -244,6 +323,13 @@ Downloads.needs = { "app", "library", "settings", "toasts", "emit" }
 local SEARCH_DEBOUNCE = 0.35
 local SEARCH_LIMIT = 20
 local THUMB_BATCH = 20
+local MAX_PARALLEL = 4
+local DEFAULT_PARALLEL = 3
+local RATE_LIMIT_PAUSE = 10
+-- Progress is shown at most this often; status changes are shown at once.
+local PROGRESS_INTERVAL = 0.1
+-- Video ids per playability check: one player request each, on a worker of its own.
+local PROBE_BATCH = 4
 
 ---@type table<string, string>
 local STATUS_TEXT = {
@@ -451,7 +537,7 @@ local function encodeQueueJob(job)
 		queueText(job.videoId),
 		queueBool(job.playlist),
 		queueText(job.container),
-		queueText(job.dir),
+		queueText(job.baseDir or job.dir),
 		queueText(job.subfolder),
 		queueBool(job.coverWrite),
 		queueBool(job.cropCover),
@@ -572,6 +658,7 @@ local function decodeQueueJob(line, cacheDir)
 		final = false,
 		closed = false,
 		dir = dir,
+		baseDir = dir,
 		subfolder = subfolder or "",
 		cacheDir = cacheDir,
 		coverWrite = coverWrite,
@@ -701,24 +788,55 @@ local function makeRunner(bundleFile)
 end
 
 ---@param self beat.ytdl.DownloadsService
----@param kind "search"|"preview"|"thumbnails"|"download"
----@return threading.Pool?
+---@param count number
+---@param runner fun(job: beat.ytdl.WorkerJob): ...
+---@return beat.ytdl.Pool?
+---@return string?
+local function createPool(self, count, runner)
+	local factory = self.poolFactory
+	if factory ~= nil then
+		local ok, created = pcall(factory, count, runner)
+		if not ok then return nil, tostring(created) end
+		return created, nil
+	end
+	local ok, pool = pcall(threading.pool, count, runner)
+	if not ok then return nil, tostring(pool) end
+	---@type beat.ytdl.Pool
+	local wrapped = {
+		run = function(_, job)
+			local handle = pool:run(job)
+			if handle == nil then return nil end
+			---@type beat.ytdl.Handle
+			local wrappedHandle = {
+				done = function() return handle:done() end,
+				join = function() return handle:join() end
+			}
+			return wrappedHandle
+		end,
+		close = function() pool:close() end
+	}
+	return wrapped, nil
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param kind "search"|"preview"|"thumbnails"|"probe"
+---@return beat.ytdl.Pool?
 ---@return string?
 local function ensurePool(self, kind)
 	local pool = self.pools[kind]
 	if pool ~= nil then return pool end
 	local bundleFile = self.bundleFile
 	if bundleFile == nil or bundleFile == "" then return nil, "The plugin was not loaded from a bundle file" end
-	local ok, created = pcall(threading.pool, 1, makeRunner(bundleFile))
-	if not ok then return nil, tostring(created) end
+	local created, err = createPool(self, 1, makeRunner(bundleFile))
+	if created == nil then return nil, err end
 	self.pools[kind] = created
 	return created
 end
 
 ---@param self beat.ytdl.DownloadsService
----@param kind "search"|"preview"|"thumbnails"|"download"
+---@param kind "search"|"preview"|"thumbnails"|"probe"
 ---@param job table
----@return threading.PoolHandle?
+---@return beat.ytdl.Handle?
 ---@return string?
 local function runPooled(self, kind, job)
 	local pool, err = ensurePool(self, kind)
@@ -730,37 +848,288 @@ local function runPooled(self, kind, job)
 end
 
 ---@param self beat.ytdl.DownloadsService
----@param job beat.ytdl.DownloadStatus
-local function startJob(self, job)
-	setStatus(job, "starting")
-	---@type beat.ytdl.WorkerJob
-	local threadJob = {
-		op = "download",
-		id = job.id,
-		kind = job.kind,
-		input = job.input,
-		videoId = job.videoId,
-		playlist = job.playlist,
-		playlistInfo = job.playlistInfo,
-		items = job.items,
-		trackCount = job.trackCount,
-		container = job.container,
-		dir = job.dir,
-		cacheDir = job.cacheDir,
-		subfolder = job.subfolder,
-		coverWrite = job.coverWrite,
-		cropCover = job.cropCover,
-		eventsAddress = job.eventAddress,
-		cancelAddress = job.cancelAddress
-	}
-	local spawned, spawnErr = runPooled(self, "download", threadJob)
-	if spawned == nil then
-		fail(self, job, spawnErr or "could not start the download thread")
-		closeChannels(job)
-		return
+---@param limit number
+---@return beat.ytdl.PoolEntry?
+---@return string?
+local function makeDownloadEntry(self, limit)
+	local bundleFile = self.bundleFile
+	if bundleFile == nil or bundleFile == "" then return nil, "The plugin was not loaded from a bundle file" end
+	local pool, err = createPool(self, limit, makeRunner(bundleFile))
+	if pool == nil then return nil, err end
+	---@type beat.ytdl.PoolEntry
+	local entry = { pool = pool, size = limit, active = 0 }
+	return entry, nil
+end
+
+--- The download pool has the current limit's size when it can change without disturbing running
+--- tracks. A change upward gets a fresh pool of the new size while the old one drains; a change
+--- downward keeps the old pool until it is idle, with dispatch itself capped at the new limit.
+---@param self beat.ytdl.DownloadsService
+---@param limit number
+---@return beat.ytdl.PoolEntry?
+---@return string?
+local function ensureDownloadPool(self, limit)
+	local entry = self.downloadPool
+	if entry == nil then
+		local created, err = makeDownloadEntry(self, limit)
+		if created == nil then return nil, err end
+		self.downloadPool = created
+		self.pools.download = created.pool
+		return created, nil
 	end
-	job.handle = spawned
-	self.running = job
+	if entry.size == limit then return entry, nil end
+	if entry.active == 0 then
+		pcall(entry.pool.close, entry.pool)
+		local created, err = makeDownloadEntry(self, limit)
+		if created == nil then
+			self.downloadPool = nil
+			return nil, err
+		end
+		self.downloadPool = created
+		self.pools.download = created.pool
+		return created, nil
+	end
+	if limit > entry.size then
+		local created, err = makeDownloadEntry(self, limit)
+		if created == nil then return nil, err end
+		self.downloadDraining[#self.downloadDraining + 1] = entry
+		self.downloadPool = created
+		self.pools.download = created.pool
+		return created, nil
+	end
+	return entry, nil
+end
+
+---@param self beat.ytdl.DownloadsService
+local function cleanupDrainingPools(self)
+	local draining = self.downloadDraining
+	if #draining == 0 then return end
+	local kept = {}
+	for at = 1, #draining do
+		local entry = draining[at]
+		if entry.active == 0 then
+			pcall(entry.pool.close, entry.pool)
+		else
+			kept[#kept + 1] = entry
+		end
+	end
+	self.downloadDraining = kept
+end
+
+---@param entry beat.ytdl.PoolEntry
+local function releasePoolEntry(entry)
+	entry.active = math.max(0, entry.active - 1)
+end
+
+---@param entry beat.ytdl.PoolEntry
+---@param job table
+---@return beat.ytdl.Handle?
+---@return string?
+local function runOnEntry(entry, job)
+	local ok, handle = pcall(entry.pool.run, entry.pool, job)
+	if not ok then return nil, tostring(handle) end
+	if handle == nil then return nil, "busy" end
+	return handle, nil
+end
+
+---@param self beat.ytdl.DownloadsService
+---@return number
+local function configuredParallel(self)
+	local values = self.settings:plugin("ytdl")
+	local raw = values.parallelDownloads
+	local number = nil
+	if type(raw) == "number" then
+		number = raw
+	elseif type(raw) == "string" then
+		number = tonumber(raw)
+	end
+	if number == nil or number ~= number then number = DEFAULT_PARALLEL end
+	number = math.floor(number + 0.5)
+	if number < 1 then number = 1 elseif number > MAX_PARALLEL then number = MAX_PARALLEL end
+	return number
+end
+
+---@param self beat.ytdl.DownloadsService
+---@return number
+local function effectiveLimit(self)
+	if self.rateLimited then return 1 end
+	return configuredParallel(self)
+end
+
+--- A refusal that means YouTube wants this client to slow down: an HTTP 429, or the "Sign in to
+--- confirm you're not a bot" check (yt's `bot_check`). An age gate is also a sign-in request, but
+--- yt names it apart, so it never counts here.
+---@param message string?
+---@param kind beat.ytdl.ErrorKind?
+---@return boolean
+local function isRateLimit(message, kind)
+	if kind == "bot_check" then return true end
+	return type(message) == "string" and message:find("HTTP 429", 1, true) ~= nil
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param message string
+---@param now number
+local function triggerRateLimit(self, message, now)
+	if not self.rateLimited then
+		self.rateLimited = true
+		log.write("warn", "ytdl: YouTube rate limited (" .. tostring(message) .. "); using 1 download at a time for this session")
+	else
+		log.write("warn", "ytdl: YouTube rate limited again (" .. tostring(message) .. "); waiting before retrying")
+	end
+	local untilAt = now + self.rateLimitPause
+	if self.pauseUntil == nil or self.pauseUntil < untilAt then self.pauseUntil = untilAt end
+end
+
+---@type table<string, string>
+local KIND_REASONS = {
+	age_restricted = "age-restricted",
+	private = "private video",
+	unavailable = "video unavailable",
+	bot_check = "YouTube asked to sign in"
+}
+
+--- Why a track did not download, in a few words for its line on the card: yt's error kind when it
+--- names one, the HTTP status, or the first clause of the message.
+---@param message string?
+---@param kind beat.ytdl.ErrorKind?
+---@return string
+local function shortReason(message, kind)
+	local known = kind ~= nil and KIND_REASONS[kind] or nil
+	if known ~= nil then return known end
+	local text = type(message) == "string" and message or ""
+	local status = text:match("HTTP (%d%d%d)")
+	if status ~= nil then return "HTTP " .. status end
+	-- yt's failures read "download failed after trying a, b: client: reason"; the last reason is
+	-- what went wrong.
+	local last = text:match(".*: ([^:]+)$")
+	if last ~= nil and last ~= "" then text = last end
+	text = meta.trim(text)
+	if text == "" then return "failed" end
+	if #text > 60 then text = text:sub(1, 57) .. "…" end
+	return text
+end
+
+---@param task beat.ytdl.TrackTask
+---@return string
+local function taskTitle(task)
+	local title = task.title
+	if title == nil or title == "" then title = meta.trim(task.item.title) end
+	if title == "" then title = "Track " .. tostring(task.number) end
+	return title
+end
+
+---@param job beat.ytdl.DownloadStatus
+local function updateAlbumProgress(job)
+	local tasks = job.tasks
+	if tasks == nil then return end
+	local total = job.taskTotal or #tasks
+	local done = job.doneCount or 0
+	local active = 0
+	local units = 0
+	for at = 1, #tasks do
+		local task = tasks[at]
+		local status = task.status
+		if status == "running" then
+			active += 1
+			local taskTotal = task.total
+			if type(taskTotal) == "number" and taskTotal > 0 then
+				local received = task.received or 0
+				if received > taskTotal then received = taskTotal end
+				units += received / taskTotal
+			end
+		elseif status == "done" or status == "failed" or status == "skipped" then
+			units += 1
+		end
+	end
+	-- A failed track counts as settled until the second pass picks it up again, and the bar keeps
+	-- its furthest point: the retry's bytes start from zero, but the bar never moves back.
+	local fraction = total > 0 and math.min(1, units / total) or 0
+	if job.fraction == nil or fraction > job.fraction then job.fraction = fraction end
+	if not job.cancelRequested and job.failureMessage == nil then
+		local text = tostring(done) .. " of " .. tostring(total) .. " done"
+		if active > 0 then text = text .. " · " .. tostring(active) .. " downloading" end
+		if job.detail ~= text then job.detail = text end
+	end
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+local function buildAlbumTasks(self, job)
+	local items = job.items or {}
+	local restricted = job.restricted or {}
+	---@type beat.ytdl.TrackTask[]
+	local tasks = {}
+	local total = #items
+	job.taskTotal = total
+	job.doneCount = 0
+	job.skipped = 0
+	job.fraction = 0
+	job.retried = false
+	job.problems = nil
+	for at = 1, total do
+		local item = items[at]
+		local trackNumber = type(item.index) == "number" and item.index or at
+		---@type beat.ytdl.TrackTask
+		local task = {
+			at = at,
+			item = item,
+			number = trackNumber,
+			status = "queued"
+		}
+		local existing = downloadIndex.find(self.index, item.id)
+		if existing ~= nil then
+			local itemTitle = meta.trim(item.title)
+			if itemTitle == "" then itemTitle = tostring(item.id or "") end
+			local itemArtist = meta.trim(item.channel)
+			if itemArtist == "" and job.playlistInfo ~= nil then
+				itemArtist = meta.trim(job.playlistInfo.channel)
+			end
+			task.status = "done"
+			task.skipped = true
+			task.track = {
+				id = item.id,
+				path = existing,
+				index = trackNumber,
+				title = itemTitle,
+				artist = itemArtist,
+				skipped = true
+			}
+			job.doneCount += 1
+			job.skipped += 1
+		elseif restricted[item.id] then
+			-- An age gate does not lift on a second try: Download again leaves it skipped.
+			task.status = "skipped"
+			task.reason = KIND_REASONS.age_restricted
+		end
+		tasks[at] = task
+	end
+	job.tasks = tasks
+	updateAlbumProgress(job)
+end
+
+---@param task beat.ytdl.TrackTask
+local function openTaskChannels(task)
+	local events = threading.channel()
+	local cancel = threading.channel()
+	task.events = events
+	task.cancel = cancel
+	task.eventAddress = events:address()
+	task.cancelAddress = cancel:address()
+end
+
+---@param task beat.ytdl.TrackTask
+local function closeTaskChannels(task)
+	if task.events ~= nil then
+		pcall(task.events.close, task.events)
+		task.events = nil
+	end
+	if task.cancel ~= nil then
+		pcall(task.cancel.close, task.cancel)
+		task.cancel = nil
+	end
+	task.eventAddress = nil
+	task.cancelAddress = nil
 end
 
 ---@param deps {
@@ -772,6 +1141,7 @@ end
 --- }
 ---@return beat.ytdl.DownloadsService
 function Downloads.new(deps)
+	local cacheDir = path.join(paths.directory(), "ytdl-cache")
 	local self = setmetatable({
 		app = deps.app,
 		library = deps.library,
@@ -785,8 +1155,8 @@ function Downloads.new(deps)
 		dirty = false,
 		queueSaved = nil,
 		pendingResume = false,
-		cacheDir = path.join(paths.directory(), "ytdl-cache"),
-		thumbDir = path.join(path.join(paths.directory(), "ytdl-cache"), "thumbs"),
+		cacheDir = cacheDir,
+		thumbDir = path.join(cacheDir, "thumbs"),
 		search = {
 			query = "",
 			kind = "playlist",
@@ -806,6 +1176,21 @@ function Downloads.new(deps)
 		previewHandle = nil,
 		previewJobToken = 0,
 		pools = {},
+		downloadPool = nil,
+		downloadDraining = {},
+		poolFactory = nil,
+		index = downloadIndex.open(cacheDir, fs),
+		rateLimited = false,
+		pauseUntil = nil,
+		rateLimitPause = RATE_LIMIT_PAUSE,
+		activeTracks = 0,
+		clock = 0,
+		progressPending = false,
+		progressAt = nil,
+		availability = {},
+		probeQueue = {},
+		probeHandle = nil,
+		probeInflight = nil,
 		thumbs = {},
 		thumbQueue = {},
 		thumbInflight = nil,
@@ -955,8 +1340,118 @@ function Service:openPlaylist(input)
 		selected = {}
 	}
 	self.preview = preview
+	self.probeQueue = {}
 	self.dirty = true
 	if self.previewHandle == nil then startPreview(self) end
+end
+
+--- Why a previewed video cannot be downloaded (age-restricted, private or removed), from the
+--- playlist page itself or a playability check, or nil when it can or is not known yet.
+---@param id string?
+---@return "age_restricted"|"private"|"unavailable"|nil
+function Service:unplayable(id)
+	if id == nil then return nil end
+	local kind = self.availability[id]
+	if kind == "age_restricted" or kind == "private" or kind == "unavailable" then return kind end
+	return nil
+end
+
+---@type table<string, number>
+local STATE_RANK = { done = 1, queued = 2, active = 3 }
+
+--- What the Download button of a search result or a playlist preview says while a card for it
+--- exists: waiting for a slot, running, or finished; nil when it can be downloaded (no card, or
+--- one that failed, was cancelled or was dismissed). A video also counts as downloading while an
+--- album with it on runs.
+---@param id string?
+---@param kind "video"|"playlist"
+---@return "queued"|"active"|"done"|nil
+function Service:downloadState(id, kind)
+	if type(id) ~= "string" or id == "" then return nil end
+	---@type "queued"|"active"|"done"|nil
+	local best = nil
+	for _, job in ipairs(self.jobs) do
+		local matches = false
+		if kind == "playlist" then
+			matches = job.kind == "playlist" and (job.videoId == id or job.input == id
+				or (job.playlistInfo ~= nil and job.playlistInfo.id == id))
+		elseif job.kind == "video" then
+			matches = job.videoId == id
+		else
+			for _, item in ipairs(job.items or {}) do
+				if item.id == id then
+					matches = true
+					break
+				end
+			end
+		end
+		if matches then
+			local status = job.status
+			---@type "queued"|"active"|"done"|nil
+			local state = nil
+			if status == "queued" then
+				state = "queued"
+			elseif status == "starting" or status == "downloading" or status == "cancelling" or status == "adding" then
+				state = "active"
+			elseif status == "done" then
+				state = "done"
+			end
+			if state ~= nil and (best == nil or STATE_RANK[state] > STATE_RANK[best]) then best = state end
+		end
+	end
+	return best
+end
+
+--- Queues the playability checks a preview's rows still need. The playlist page already marks
+--- removed and private rows; an age gate only shows in a player request.
+---@param items beat.ytdl.PlaylistItem[]
+function Service:queueProbes(items)
+	local queue = {} ---@type string[]
+	local queued = {} ---@type table<string, boolean>
+	for _, item in ipairs(items) do
+		local id = item.id
+		if item.errorKind ~= nil and self.availability[id] == nil then self.availability[id] = item.errorKind end
+		if self.availability[id] == nil and not queued[id] then
+			queued[id] = true
+			queue[#queue + 1] = id
+		end
+	end
+	self.probeQueue = queue
+end
+
+--- Ticks or unticks one preview row; a row that cannot be downloaded stays unticked.
+---@param index number
+function Service:toggleTrack(index)
+	local preview = self.preview
+	local playlist = preview ~= nil and preview.playlist or nil
+	if preview == nil or playlist == nil then return end
+	local item = (playlist.items or {})[index]
+	if item == nil or self:unplayable(item.id) ~= nil then return end
+	preview.selected[index] = not (preview.selected[index] == true)
+	self.dirty = true
+end
+
+--- Ticks every downloadable preview row, or unticks them all.
+---@param value boolean
+function Service:selectAll(value)
+	local preview = self.preview
+	local playlist = preview ~= nil and preview.playlist or nil
+	if preview == nil or playlist == nil then return end
+	for at, item in ipairs(playlist.items or {}) do
+		preview.selected[at] = value and self:unplayable(item.id) == nil
+	end
+	self.dirty = true
+end
+
+--- Unticks the preview's rows that turned out not to be downloadable.
+function Service:deselectUnplayable()
+	local preview = self.preview
+	local playlist = preview ~= nil and preview.playlist or nil
+	if preview == nil or playlist == nil then return end
+	for at, item in ipairs(playlist.items or {}) do
+		if self:unplayable(item.id) ~= nil then preview.selected[at] = false end
+	end
+	self.dirty = true
 end
 
 ---@param job beat.ytdl.DownloadStatus
@@ -969,88 +1464,56 @@ function Service:handleEvent(job, event)
 		if type(event.author) == "string" then job.author = event.author end
 		if type(event.videoTitle) == "string" then job.videoTitle = event.videoTitle end
 		if type(event.path) == "string" then job.path = event.path end
-		if type(event.dir) == "string" then job.dir = event.dir end
-		if event.playlist == true then job.playlist = true end
 		local container = event.container
 		if container == "webm" then
 			job.container = "webm"
 		elseif container == "m4a" then
 			job.container = "m4a"
 		end
-		if job.playlist then
-			job.label = job.title ~= nil and job.title ~= "" and job.title or startedLabel(job)
-		else
-			job.label = startedLabel(job)
-		end
+		job.label = startedLabel(job)
 		job.detail = FORMAT_NAMES[job.container]
-		if not job.cancelRequested then setStatus(job, "downloading") end
-		return true
-	elseif event.kind == "track" then
-		if type(event.index) == "number" then job.trackIndex = event.index end
-		if type(event.count) == "number" then job.trackCount = event.count end
-		if type(event.title) == "string" then job.trackTitle = event.title end
-		job.received = 0
-		job.total = nil
-		local prefix = job.trackIndex ~= nil and ("Track " .. tostring(job.trackIndex))
-			.. (job.trackCount ~= nil and (" of " .. tostring(job.trackCount)) or "") or ""
-		if job.trackTitle ~= nil and job.trackTitle ~= "" then
-			prefix = (prefix ~= "" and (prefix .. " · ") or "") .. job.trackTitle
-		end
-		if event.skipped == true then prefix = prefix .. " · already in your library" end
-		job.detail = prefix
 		if not job.cancelRequested then setStatus(job, "downloading") end
 		return true
 	elseif event.kind == "progress" then
 		if type(event.received) == "number" then job.received = event.received end
 		if type(event.total) == "number" then job.total = event.total end
-		local bytes
 		if job.total ~= nil then
-			bytes = byteFormat.bytes(job.received) .. " of " .. byteFormat.bytes(job.total)
+			job.detail = byteFormat.bytes(job.received) .. " of " .. byteFormat.bytes(job.total)
 		else
-			bytes = byteFormat.bytes(job.received)
-		end
-		if job.playlist and job.trackIndex ~= nil then
-			job.detail = "Track " .. tostring(job.trackIndex)
-				.. (job.trackCount ~= nil and (" of " .. tostring(job.trackCount)) or "")
-				.. " · " .. bytes
-		else
-			job.detail = bytes
+			job.detail = byteFormat.bytes(job.received)
 		end
 		if not job.cancelRequested then setStatus(job, "downloading") end
-		return true
+		self.progressPending = true
+		return false
 	elseif event.kind == "done" then
 		if type(event.path) == "string" then job.path = event.path end
-		if type(event.dir) == "string" then job.dir = event.dir end
+		downloadIndex.remember(self.index, event.videoId, event.path)
 		if type(event.title) == "string" then job.title = event.title end
 		if type(event.artist) == "string" then job.artist = event.artist end
 		if type(event.author) == "string" then job.author = event.author end
 		if type(event.videoTitle) == "string" then job.videoTitle = event.videoTitle end
-		if event.playlist == true then job.playlist = true end
 		if type(event.skippedCount) == "number" then job.skipped = event.skippedCount end
-		if type(event.tracks) == "table" then
-			job.tracks = event.tracks
-			job.trackCount = #event.tracks
-		end
 		local container = event.container
 		if container == "webm" then
 			job.container = "webm"
 		elseif container == "m4a" then
 			job.container = "m4a"
 		end
-		if job.playlist then
-			job.label = job.title ~= nil and job.title ~= "" and job.title or startedLabel(job)
-			local count = job.tracks ~= nil and #job.tracks or (job.trackCount or 0)
-			job.detail = tostring(count) .. (count == 1 and " track" or " tracks")
-		else
-			job.label = startedLabel(job)
-			job.detail = job.path ~= nil and path.basename(job.path) or nil
-		end
+		job.label = startedLabel(job)
+		job.detail = job.path ~= nil and path.basename(job.path) or nil
 		job.final = true
 		setStatus(job, "adding")
 		self.emit({ type = "libraryAddFolder", path = job.dir })
 		return true
 	elseif event.kind == "error" then
-		fail(self, job, type(event.message) == "string" and event.message or "The download failed")
+		local message = type(event.message) == "string" and event.message or "The download failed"
+		if isRateLimit(message, event.errorKind) and not job.rateRetried and not job.cancelRequested then
+			job.pendingRetry = message
+			job.error = message
+			job.detail = message
+			return true
+		end
+		fail(self, job, message)
 		return true
 	elseif event.kind == "cancelled" then
 		job.detail = "Cancelled"
@@ -1079,6 +1542,624 @@ function Service:drain(job)
 	return changed
 end
 
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+---@param task beat.ytdl.TrackTask
+---@param event beat.ytdl.WorkerEvent
+---@return boolean changed # Whether the card changed beyond its progress, which is paced
+local function handleTaskEvent(self, job, task, event)
+	if event.kind == "track" then
+		if type(event.title) == "string" then task.title = event.title end
+		if type(event.artist) == "string" then task.artist = event.artist end
+		if event.skipped == true then task.skipped = true end
+		updateAlbumProgress(job)
+		return true
+	elseif event.kind == "progress" then
+		if type(event.received) == "number" then task.received = event.received end
+		if type(event.total) == "number" then task.total = event.total end
+		updateAlbumProgress(job)
+		self.progressPending = true
+		return false
+	elseif task.terminalEvent ~= nil then
+		return false
+	elseif event.kind == "trackDone" then
+		task.terminalEvent = "done"
+		if type(event.track) == "table" then task.track = event.track end
+		if type(event.container) == "string" then
+			job.container = event.container == "m4a" and "m4a" or "webm"
+		end
+		return true
+	elseif event.kind == "trackSkipped" then
+		task.terminalEvent = "skipped"
+		if type(event.title) == "string" and event.title ~= "" then task.title = event.title end
+		task.reason = shortReason(event.reason, event.errorKind)
+		return true
+	elseif event.kind == "error" then
+		task.terminalEvent = "error"
+		task.errorMessage = type(event.message) == "string" and event.message or "The download failed"
+		task.errorKind = event.errorKind
+		return true
+	elseif event.kind == "cancelled" then
+		task.terminalEvent = "cancelled"
+		return true
+	end
+	return false
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+---@param task beat.ytdl.TrackTask
+---@return boolean changed
+local function drainTaskEvents(self, job, task)
+	local events = task.events
+	if events == nil then return false end
+	local changed = false
+	for _ = 1, 256 do
+		---@type unknown
+		local raw = events:pop()
+		if raw == nil then break end
+		if isWorkerEvent(raw) and handleTaskEvent(self, job, task, raw) then changed = true end
+	end
+	return changed
+end
+
+---@param task beat.ytdl.TrackTask
+local function cancelTask(task)
+	if task.status == "running" then
+		task.cancelRequested = true
+		if task.cancel ~= nil then pcall(task.cancel.push, task.cancel, true) end
+	elseif task.status == "queued" then
+		task.status = "cancelled"
+	end
+end
+
+--- An album-level failure (no thread to run on): the album stops, its running tracks are
+--- cancelled, and the card fails once they have unwound. A track's own failure never lands here.
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+---@param message string
+local function failAlbumTask(self, job, message)
+	if job.failureMessage ~= nil then return end
+	job.failureMessage = message
+	if not job.cancelRequested then
+		job.detail = "Cancelling…"
+		setStatus(job, "cancelling")
+	end
+	for _, task in ipairs(job.tasks or {}) do cancelTask(task) end
+	updateAlbumProgress(job)
+	self.dirty = true
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+local function finalizeCancelled(self, job)
+	job.detail = "Cancelled"
+	job.final = true
+	job.cancelRequested = false
+	setStatus(job, "cancelled")
+	closeChannels(job)
+	self.dirty = true
+	self:saveQueue()
+end
+
+--- Every track has settled: the album goes to the library with what downloaded, and the tracks
+--- that failed or were skipped are listed on its card. Only an album where nothing downloaded at
+--- all fails.
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+---@return boolean changed
+local function completeAlbum(self, job)
+	if job.final then return false end
+	local tracks = {} ---@type beat.ytdl.DownloadedTrack[]
+	local problems = {} ---@type beat.ytdl.TrackProblem[]
+	local restricted = job.restricted or {}
+	for _, task in ipairs(job.tasks or {}) do
+		if task.status == "done" and task.track ~= nil then
+			tracks[#tracks + 1] = task.track
+		elseif task.status == "skipped" then
+			problems[#problems + 1] = { kind = "skipped", title = taskTitle(task), reason = task.reason or "skipped" }
+			if task.reason == KIND_REASONS.age_restricted then restricted[task.item.id] = true end
+		else
+			problems[#problems + 1] = { kind = "failed", title = taskTitle(task), reason = task.reason or "failed" }
+		end
+	end
+	job.restricted = next(restricted) ~= nil and restricted or nil
+	job.problems = #problems > 0 and problems or nil
+	job.tracks = tracks
+	job.downloaded = #tracks
+	job.fraction = 1
+	if job.title ~= nil and job.title ~= "" then
+		job.label = job.title
+	else
+		job.label = startedLabel(job)
+	end
+	if #tracks == 0 then
+		fail(self, job, "No track could be downloaded")
+		closeChannels(job)
+		self.dirty = true
+		return true
+	end
+	if #problems > 0 then
+		job.detail = tostring(#tracks) .. " of " .. tostring(job.taskTotal or #tracks) .. " downloaded"
+	else
+		job.detail = tostring(#tracks) .. (#tracks == 1 and " track" or " tracks")
+	end
+	job.final = true
+	setStatus(job, "adding")
+	self:saveQueue()
+	self.emit({ type = "libraryAddFolder", path = job.dir })
+	self.dirty = true
+	return true
+end
+
+-- The pause before failed tracks get their second try, one at a time, once the rest of the album
+-- has settled.
+local RETRY_PAUSE = 3
+
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+---@return boolean changed
+local function checkAlbumComplete(self, job)
+	if job.kind ~= "playlist" or job.final then return false end
+	if job.prepHandle ~= nil then return false end
+	local tasks = job.tasks
+	if tasks == nil then return false end
+	local failed = 0
+	for _, task in ipairs(tasks) do
+		if task.status == "running" or (task.status == "queued" and not job.cancelRequested and job.failureMessage == nil) then
+			return false
+		end
+		if task.status == "failed" then failed += 1 end
+	end
+	if job.cancelRequested then
+		finalizeCancelled(self, job)
+		return true
+	end
+	if job.failureMessage ~= nil then
+		local message = job.failureMessage
+		job.failureMessage = nil
+		fail(self, job, message)
+		closeChannels(job)
+		return true
+	end
+	if failed > 0 and not job.retried then
+		job.retried = true
+		local at = self.clock + RETRY_PAUSE
+		for _, task in ipairs(tasks) do
+			if task.status == "failed" then
+				task.status = "queued"
+				task.retryAt = at
+			end
+		end
+		log.write("info", "ytdl: retrying " .. tostring(failed) .. " failed track(s) of " .. tostring(job.title or job.input))
+		self.dirty = true
+		return true
+	end
+	return completeAlbum(self, job)
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+---@param task beat.ytdl.TrackTask
+---@param message string
+---@param kind beat.ytdl.ErrorKind?
+---@param now number
+---@return boolean changed
+local function finishTaskError(self, job, task, message, kind, now)
+	if job.cancelRequested or job.failureMessage ~= nil then
+		task.status = "cancelled"
+		return checkAlbumComplete(self, job)
+	end
+	if isRateLimit(message, kind) and not task.rateRetried then
+		triggerRateLimit(self, message, now)
+		task.rateRetried = true
+		task.status = "queued"
+		task.retryAt = math.max(now + self.rateLimitPause, self.pauseUntil or 0)
+		task.track = nil
+		task.received = nil
+		task.total = nil
+		updateAlbumProgress(job)
+		log.write("warn", "ytdl: retrying track " .. tostring(task.item.id) .. " after a YouTube rate limit")
+		self.dirty = true
+		return true
+	end
+	log.write("warn", "ytdl: track " .. tostring(task.item.id) .. " failed: " .. message)
+	task.status = "failed"
+	task.reason = shortReason(message, kind)
+	updateAlbumProgress(job)
+	return checkAlbumComplete(self, job)
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+---@param task beat.ytdl.TrackTask
+---@param now number
+---@return boolean changed
+local function joinTask(self, job, task, now)
+	local handle = task.handle
+	if handle == nil then return false end
+	task.handle = nil
+	local ok, result, workerErr = pcall(handle.join, handle)
+	if task.poolEntry ~= nil then
+		releasePoolEntry(task.poolEntry)
+		task.poolEntry = nil
+	end
+	self.activeTracks = math.max(0, self.activeTracks - 1)
+	drainTaskEvents(self, job, task)
+	closeTaskChannels(task)
+	local terminal = task.terminalEvent
+	task.terminalEvent = nil
+	local message = task.errorMessage
+	local kind = task.errorKind
+	task.errorMessage = nil
+	task.errorKind = nil
+	if terminal == nil then
+		if job.cancelRequested or task.cancelRequested then
+			terminal = "cancelled"
+		else
+			-- The thread ended without a terminal event: its error is the answer.
+			terminal = "error"
+			if not ok then
+				message = tostring(result)
+			elseif type(workerErr) == "string" and workerErr ~= "" then
+				message = workerErr
+			elseif type(result) == "string" and result ~= "" then
+				message = result
+			end
+		end
+	end
+	task.cancelRequested = false
+	self.dirty = true
+	if terminal == "done" and task.track ~= nil then
+		task.status = "done"
+		job.doneCount = (job.doneCount or 0) + 1
+		local track = task.track
+		if track.skipped == true then
+			task.skipped = true
+			job.skipped = (job.skipped or 0) + 1
+		end
+		downloadIndex.remember(self.index, track.id, track.path)
+		updateAlbumProgress(job)
+		return checkAlbumComplete(self, job)
+	elseif terminal == "skipped" then
+		task.status = "skipped"
+		updateAlbumProgress(job)
+		return checkAlbumComplete(self, job)
+	elseif terminal == "cancelled" then
+		task.status = "cancelled"
+		updateAlbumProgress(job)
+		return checkAlbumComplete(self, job)
+	end
+	if terminal == "done" then message = "The download ended without a track" end
+	return finishTaskError(self, job, task, message or "The download failed", kind, now)
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+---@param now number
+---@return boolean changed
+local function joinPrep(self, job, now)
+	local handle = job.prepHandle
+	if handle == nil then return false end
+	job.prepHandle = nil
+	local ok, result, workerErr = pcall(handle.join, handle)
+	if job.prepPoolEntry ~= nil then
+		releasePoolEntry(job.prepPoolEntry)
+		job.prepPoolEntry = nil
+	end
+	job.prepared = true
+	if job.cancelRequested then
+		finalizeCancelled(self, job)
+		return true
+	end
+	local prepErr = nil
+	if not ok then
+		prepErr = tostring(result)
+	elseif result == nil then
+		prepErr = type(workerErr) == "string" and workerErr or "Could not prepare the album"
+	elseif type(result) ~= "table" then
+		prepErr = "Could not prepare the album"
+	end
+	if prepErr ~= nil then
+		fail(self, job, prepErr)
+		closeChannels(job)
+		return true
+	end
+	local prepared = result
+	if type(prepared.dir) == "string" and prepared.dir ~= "" then job.dir = prepared.dir end
+	if type(prepared.title) == "string" and prepared.title ~= "" then
+		job.title = prepared.title
+	elseif job.title == nil or job.title == "" then
+		job.title = startedLabel(job)
+	end
+	if type(prepared.channel) == "string" then
+		job.artist = prepared.channel
+		job.author = prepared.channel
+	end
+	if type(prepared.container) == "string" then job.container = prepared.container == "m4a" and "m4a" or "webm" end
+	if type(prepared.trackCount) == "number" then job.trackCount = prepared.trackCount end
+	if type(prepared.playlistInfo) == "table" then job.playlistInfo = prepared.playlistInfo end
+	if job.items == nil and type(prepared.items) == "table" then job.items = prepared.items end
+	job.playlist = true
+	job.label = job.title ~= nil and job.title ~= "" and job.title or startedLabel(job)
+	setStatus(job, "downloading")
+	buildAlbumTasks(self, job)
+	self.dirty = true
+	if checkAlbumComplete(self, job) then return true end
+	return true
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param now number
+---@return boolean changed
+---@return number? nextAt
+local function dispatchDownloads(self, now)
+	cleanupDrainingPools(self)
+	if self.pauseUntil ~= nil and now >= self.pauseUntil then self.pauseUntil = nil end
+	local limit = effectiveLimit(self)
+	local paused = self.pauseUntil ~= nil and now < self.pauseUntil
+	local nextAt = self.pauseUntil
+	local changed = false
+	local jobs = self.jobs
+	for at = 1, #jobs do
+		local job = jobs[at]
+		if job.kind == "playlist" then
+			if job.status == "queued" and not job.prepared and job.prepHandle == nil and not paused then
+				local entry, poolErr = ensureDownloadPool(self, limit)
+				if entry ~= nil then
+					---@type beat.ytdl.WorkerJob
+					local payload = {
+						op = "prepare",
+						id = job.id,
+						input = job.input,
+						playlistInfo = job.playlistInfo,
+						items = job.items,
+						trackCount = job.trackCount,
+						container = job.container,
+						dir = job.baseDir or job.dir,
+						cacheDir = job.cacheDir,
+						subfolder = job.subfolder
+					}
+					local handle, runErr = runOnEntry(entry, payload)
+					if handle ~= nil then
+						entry.active += 1
+						job.prepHandle = handle
+						job.prepPoolEntry = entry
+						setStatus(job, "starting")
+						changed = true
+					elseif runErr ~= "busy" then
+						fail(self, job, runErr or "could not start the download thread")
+						closeChannels(job)
+						changed = true
+					end
+				elseif poolErr ~= nil then
+					fail(self, job, poolErr)
+					closeChannels(job)
+					changed = true
+				end
+			elseif job.prepared and job.tasks ~= nil and job.status == "downloading"
+				and not job.cancelRequested and job.failureMessage == nil and not paused then
+				local tasks = job.tasks
+				-- The second pass over failed tracks runs them one at a time.
+				local albumRunning = 0
+				for _, task in ipairs(tasks) do
+					if task.status == "running" then albumRunning += 1 end
+				end
+				for ti = 1, #tasks do
+					if self.activeTracks >= limit then break end
+					if job.retried and albumRunning >= 1 then break end
+					local task = tasks[ti]
+					if task.status == "queued" then
+						if task.retryAt ~= nil and now < task.retryAt then
+							if nextAt == nil or task.retryAt < nextAt then nextAt = task.retryAt end
+						else
+							local entry, poolErr = ensureDownloadPool(self, limit)
+							if entry == nil then
+								failAlbumTask(self, job, poolErr or "could not start the download thread")
+								checkAlbumComplete(self, job)
+								changed = true
+								break
+							end
+							openTaskChannels(task)
+							---@type beat.ytdl.WorkerJob
+							local payload = {
+								op = "track",
+								id = job.id,
+								input = job.input,
+								task = task.at,
+								index = task.number,
+								count = job.trackCount,
+								item = task.item,
+								playlistInfo = job.playlistInfo,
+								container = job.container,
+								dir = job.dir,
+								cacheDir = job.cacheDir,
+								subfolder = job.subfolder,
+								coverWrite = job.coverWrite,
+								cropCover = job.cropCover,
+								eventsAddress = task.eventAddress,
+								cancelAddress = task.cancelAddress
+							}
+							local handle, runErr = runOnEntry(entry, payload)
+							if handle ~= nil then
+								entry.active += 1
+								self.activeTracks += 1
+								albumRunning += 1
+								task.handle = handle
+								task.poolEntry = entry
+								task.status = "running"
+								task.retryAt = nil
+								task.terminalEvent = nil
+								task.errorMessage = nil
+								task.received = nil
+								task.total = nil
+								task.cancelRequested = false
+								changed = true
+							else
+								closeTaskChannels(task)
+								if runErr == "busy" then break end
+								failAlbumTask(self, job, runErr or "could not start the download thread")
+								checkAlbumComplete(self, job)
+								changed = true
+								break
+							end
+						end
+					end
+				end
+				updateAlbumProgress(job)
+			end
+		elseif job.kind == "video" and job.status == "queued" and job.handle == nil and not paused then
+			if self.activeTracks < limit then
+				if job.retryAt ~= nil and now < job.retryAt then
+					if nextAt == nil or job.retryAt < nextAt then nextAt = job.retryAt end
+				else
+					local entry, poolErr = ensureDownloadPool(self, limit)
+					if entry ~= nil then
+						---@type beat.ytdl.WorkerJob
+						local payload = {
+							op = "download",
+							id = job.id,
+							kind = job.kind,
+							input = job.input,
+							videoId = job.videoId,
+							playlist = job.playlist,
+							playlistInfo = job.playlistInfo,
+							items = job.items,
+							trackCount = job.trackCount,
+							container = job.container,
+							dir = job.dir,
+							cacheDir = job.cacheDir,
+							subfolder = job.subfolder,
+							coverWrite = job.coverWrite,
+							cropCover = job.cropCover,
+							eventsAddress = job.eventAddress,
+							cancelAddress = job.cancelAddress
+						}
+						local handle, runErr = runOnEntry(entry, payload)
+						if handle ~= nil then
+							entry.active += 1
+							self.activeTracks += 1
+							job.handle = handle
+							job.poolEntry = entry
+							job.retryAt = nil
+							job.pendingRetry = nil
+							job.error = nil
+							setStatus(job, "starting")
+							changed = true
+						elseif runErr ~= "busy" then
+							fail(self, job, runErr or "could not start the download thread")
+							closeChannels(job)
+							changed = true
+						end
+					elseif poolErr ~= nil then
+						fail(self, job, poolErr)
+						closeChannels(job)
+						changed = true
+					end
+				end
+			end
+		end
+	end
+	return changed, nextAt
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param job beat.ytdl.DownloadStatus
+---@param now number
+---@return boolean changed
+local function processSingleJob(self, job, now)
+	local handle = job.handle
+	if handle == nil then return false end
+	local changed = self:drain(job)
+	if handle:done() then
+		local joined, result, workerErr = pcall(handle.join, handle)
+		job.handle = nil
+		if job.poolEntry ~= nil then
+			releasePoolEntry(job.poolEntry)
+			job.poolEntry = nil
+		end
+		self.activeTracks = math.max(0, self.activeTracks - 1)
+		if self:drain(job) then changed = true end
+		changed = true
+		if job.pendingRetry ~= nil and not job.final then
+			local message = job.pendingRetry
+			job.pendingRetry = nil
+			triggerRateLimit(self, message, now)
+			job.rateRetries = (job.rateRetries or 0) + 1
+			job.retryAt = math.max(now + self.rateLimitPause, self.pauseUntil or 0)
+			log.write("warn", "ytdl: retrying " .. tostring(job.videoId or job.input) .. " after a YouTube rate limit")
+			closeChannels(job)
+			local events = threading.channel()
+			local cancel = threading.channel()
+			job.events = events
+			job.cancel = cancel
+			job.eventAddress = events:address()
+			job.cancelAddress = cancel:address()
+			job.closed = false
+			job.status = "queued"
+			job.statusText = "Queued"
+			job.detail = FORMAT_NAMES[job.container]
+			job.error = nil
+			job.final = false
+			self.dirty = true
+		else
+			if not job.final then
+				if job.cancelRequested then
+					job.detail = "Cancelled"
+					job.final = true
+					job.cancelRequested = false
+					setStatus(job, "cancelled")
+					self:saveQueue()
+				elseif not joined then
+					fail(self, job, tostring(result))
+				elseif type(workerErr) == "string" and workerErr ~= "" then
+					fail(self, job, workerErr)
+				elseif type(result) == "string" and result ~= "" then
+					fail(self, job, result)
+				else
+					fail(self, job, "The download ended without a result")
+				end
+			end
+			closeChannels(job)
+		end
+	end
+	return changed
+end
+
+---@param self beat.ytdl.DownloadsService
+---@param now number
+---@return boolean changed
+---@return number? nextAt
+local function processDownloads(self, now)
+	local changed = false
+	local jobs = self.jobs
+	for at = 1, #jobs do
+		local job = jobs[at]
+		if job.kind == "playlist" then
+			if job.prepHandle ~= nil and job.prepHandle:done() then
+				if joinPrep(self, job, now) then changed = true end
+			end
+			local tasks = job.tasks
+			if tasks ~= nil then
+				for ti = 1, #tasks do
+					local task = tasks[ti]
+					if task.handle ~= nil then
+						if drainTaskEvents(self, job, task) then changed = true end
+						if task.handle ~= nil and task.handle:done() then
+							if joinTask(self, job, task, now) then changed = true end
+						end
+					end
+				end
+			end
+		elseif job.kind == "video" and job.handle ~= nil then
+			if processSingleJob(self, job, now) then changed = true end
+		end
+	end
+	local dispatched, nextAt = dispatchDownloads(self, now)
+	if dispatched then changed = true end
+	return changed, nextAt
+end
+
 ---@param job beat.ytdl.DownloadStatus
 ---@param library beat.Library
 ---@param track beat.Track?
@@ -1095,6 +2176,9 @@ function Service:finishJob(job, library, track)
 	if job.playlist then
 		local count = job.tracks ~= nil and #job.tracks or (job.trackCount or 0)
 		local text = tostring(count) .. (count == 1 and " track" or " tracks")
+		if job.problems ~= nil then
+			text = tostring(count) .. " of " .. tostring(job.taskTotal or count) .. " downloaded"
+		end
 		if job.skipped ~= nil and job.skipped > 0 then
 			text = text .. ", " .. tostring(job.skipped) .. " already in your library"
 		end
@@ -1233,6 +2317,7 @@ function Service:enqueue(input, formatValue)
 			final = false,
 			closed = false,
 			dir = dir,
+			baseDir = dir,
 			subfolder = subfolder,
 			cacheDir = self.cacheDir,
 			coverWrite = coverWrite,
@@ -1338,6 +2423,7 @@ function Service:downloadPlaylist(formatValue)
 		final = false,
 		closed = false,
 		dir = dir,
+		baseDir = dir,
 		subfolder = subfolder,
 		cacheDir = self.cacheDir,
 		coverWrite = coverWrite,
@@ -1356,14 +2442,18 @@ function Service:downloadPlaylist(formatValue)
 	self:startNextQueued()
 end
 
---- Whether a finished album has something to repair: a failed or cancelled run, or a finished
---- run whose files are no longer all on disk (so Download again only replaces those).
+--- Whether a finished album has something to repair: a failed or cancelled run, tracks that failed
+--- twice, or a finished run whose files are no longer all on disk (so Download again only
+--- replaces those). An age-restricted track alone is nothing a second run could fix.
 ---@param job beat.ytdl.DownloadStatus
 ---@return boolean
 function Service:canDownloadAgain(job)
 	if job.kind ~= "playlist" and job.playlist ~= true then return false end
 	if job.status == "error" or job.status == "cancelled" then return #(job.items or {}) > 0 end
 	if job.status ~= "done" then return false end
+	for _, problem in ipairs(job.problems or {}) do
+		if problem.kind == "failed" then return true end
+	end
 	local tracks = job.tracks
 	if type(tracks) ~= "table" or #tracks == 0 then return false end
 	for _, track in ipairs(tracks) do
@@ -1403,6 +2493,21 @@ function Service:downloadAgain(id)
 			job.total = nil
 			job.trackIndex = nil
 			job.trackTitle = nil
+			job.tasks = nil
+			job.taskTotal = nil
+			job.doneCount = 0
+			job.fraction = nil
+			job.prepared = false
+			job.prepHandle = nil
+			job.prepPoolEntry = nil
+			job.failureMessage = nil
+			job.retryAt = nil
+			job.rateRetried = nil
+			job.pendingRetry = nil
+			job.retried = nil
+			job.problems = nil
+			job.downloaded = nil
+			job.dir = job.baseDir or job.dir
 			job.detail = FORMAT_NAMES[job.container]
 			job.status = "queued"
 			job.statusText = "Queued"
@@ -1415,13 +2520,7 @@ function Service:downloadAgain(id)
 end
 
 function Service:startNextQueued()
-	if self.running ~= nil then return end
-	for _, job in ipairs(self.jobs) do
-		if job.status == "queued" then
-			startJob(self, job)
-			if self.running ~= nil then return end
-		end
-	end
+	self.dirty = true
 end
 
 ---@param id number
@@ -1439,7 +2538,13 @@ function Service:cancelJob(id)
 				job.cancelRequested = true
 				job.detail = "Cancelling…"
 				setStatus(job, "cancelling")
-				job.cancel:push(true)
+				if job.cancel ~= nil then pcall(job.cancel.push, job.cancel, true) end
+				local tasks = job.tasks
+				if tasks ~= nil then
+					for _, task in ipairs(tasks) do cancelTask(task) end
+					updateAlbumProgress(job)
+					checkAlbumComplete(self, job)
+				end
 				self.dirty = true
 				self:saveQueue()
 				return
@@ -1600,7 +2705,8 @@ function Service:step(now)
 					preview.error = nil
 					preview.selected = {}
 					local items = type(playlist.items) == "table" and playlist.items or {}
-					for at = 1, #items do preview.selected[at] = true end
+					self:queueProbes(items)
+					for at = 1, #items do preview.selected[at] = self:unplayable(items[at].id) == nil end
 					if type(playlist.thumbnail) == "string" and playlist.thumbnail ~= "" then
 						self:requestThumbnail(tostring(playlist.id or "playlist"), playlist.thumbnail)
 					end
@@ -1679,55 +2785,100 @@ function Service:step(now)
 		end
 	end
 
-	-- Downloads: one worker thread at a time.
-	local running = self.running
-	if running ~= nil then
-		if self:drain(running) then changed = true end
-		local handle = running.handle
-		if handle ~= nil and handle:done() then
-			local joined, result, workerErr = pcall(handle.join, handle)
-			running.handle = nil
-			self.running = nil
-			if self:drain(running) then changed = true end
-			if not running.final then
-				if not joined then
-					fail(self, running, tostring(result))
-				elseif type(workerErr) == "string" and workerErr ~= "" then
-					fail(self, running, workerErr)
-				elseif type(result) == "string" and result ~= "" then
-					fail(self, running, result)
-				else
-					fail(self, running, "The download ended without a result")
+	-- Playability of the previewed videos, a few at a time on a worker of its own.
+	if self.probeHandle ~= nil then
+		local handle = self.probeHandle
+		if handle:done() then
+			self.probeHandle = nil
+			self.probeInflight = nil
+			local ok, result = pcall(handle.join, handle)
+			if ok and type(result) == "table" and type(result.results) == "table" then
+				for _, entry in ipairs(result.results) do
+					-- A transport error or a bot check says nothing about the video: it stays
+					-- selectable, unprobed.
+					local kind = entry.kind
+					if kind == "ok" or kind == "age_restricted" or kind == "private" or kind == "unavailable" then
+						self.availability[entry.id] = kind
+					end
 				end
-				changed = true
+				self:deselectUnplayable()
 			end
-			closeChannels(running)
-			self:startNextQueued()
-		elseif handle ~= nil then
+			changed = true
+		else
 			soon(0.05)
 		end
-	elseif #self.jobs > 0 then
-		self:startNextQueued()
 	end
+	if self.probeHandle == nil and #self.probeQueue > 0 then
+		local batch = {} ---@type string[]
+		while #batch < PROBE_BATCH and #self.probeQueue > 0 do
+			local id = table.remove(self.probeQueue, 1)
+			if self.availability[id] == nil then batch[#batch + 1] = id end
+		end
+		if #batch > 0 then
+			local handle = runPooled(self, "probe", { op = "availability", ids = batch, cacheDir = self.cacheDir })
+			if handle == nil then
+				self.probeQueue = {}
+			else
+				self.probeHandle = handle
+				self.probeInflight = batch
+				soon(0.05)
+			end
+		end
+	end
+
+	-- Downloads: album preparation and tracks run on a shared pool, capped by the setting.
+	self.clock = now
+	local downloaded, nextAt = processDownloads(self, now)
+	if downloaded then changed = true end
 
 	if self.dirty then
 		changed = true
 		self.dirty = false
 	end
+	-- Byte progress arrives a few times a second per track and each frame rebuilds the page, so
+	-- it is shown at a steady pace; any other change is shown at once and carries it along.
+	if self.progressPending then
+		if changed or self.progressAt == nil or now - self.progressAt >= PROGRESS_INTERVAL then
+			changed = true
+			self.progressPending = false
+			self.progressAt = now
+		else
+			soon(self.progressAt + PROGRESS_INTERVAL - now)
+		end
+	end
 
-	local active = self.running ~= nil
-	if not active then
-		for _, job in ipairs(self.jobs) do
-			if job.status == "queued" or job.status == "adding" then
-				active = true
-				break
+	local runningWork = false
+	local active = false
+	for _, job in ipairs(self.jobs) do
+		local status = job.status
+		if status == "queued" or status == "starting" or status == "downloading" or status == "cancelling"
+			or status == "adding" then
+			active = true
+		end
+		if job.handle ~= nil or job.prepHandle ~= nil or status == "adding" then runningWork = true end
+		local tasks = job.tasks
+		if tasks ~= nil then
+			for at = 1, #tasks do
+				if tasks[at].handle ~= nil then
+					runningWork = true
+					break
+				end
 			end
 		end
 	end
 	if search.loading or search.pending or search.handle ~= nil or search.queuedJob ~= nil then active = true end
 	if preview ~= nil and (preview.loading or self.previewHandle ~= nil) then active = true end
 	if self.thumbHandle ~= nil or #self.thumbQueue > 0 then active = true end
-	if active then soon(0.05) end
+	if self.probeHandle ~= nil or #self.probeQueue > 0 then active = true end
+	if runningWork then
+		soon(0.05)
+	elseif active then
+		if nextAt ~= nil then
+			soon(math.max(0.01, nextAt - now))
+		else
+			soon(0.05)
+		end
+	end
 	if wait == nil then return changed or nil, false end
 	return changed or nil, wait
 end
@@ -1742,12 +2893,64 @@ function Service:shutdown()
 			setStatus(job, "cancelled")
 		elseif job.status == "starting" or job.status == "downloading" or job.status == "cancelling" then
 			job.cancelRequested = true
-			job.cancel:push(true)
+			if job.cancel ~= nil then pcall(job.cancel.push, job.cancel, true) end
+		end
+		if job.prepHandle ~= nil then
+			local handle = job.prepHandle
+			job.prepHandle = nil
+			if job.prepPoolEntry ~= nil then
+				releasePoolEntry(job.prepPoolEntry)
+				job.prepPoolEntry = nil
+			end
+			if handle:done() then
+				pcall(handle.join, handle)
+			else
+				busy = true
+			end
+		end
+		local tasks = job.tasks
+		if tasks ~= nil then
+			for at = 1, #tasks do
+				local task = tasks[at]
+				if task.cancel ~= nil and task.status == "running" then
+					pcall(task.cancel.push, task.cancel, true)
+				end
+				local taskHandle = task.handle
+				if taskHandle ~= nil then
+					task.handle = nil
+					if task.poolEntry ~= nil then
+						releasePoolEntry(task.poolEntry)
+						task.poolEntry = nil
+					end
+					if taskHandle:done() then
+						pcall(taskHandle.join, taskHandle)
+						closeTaskChannels(task)
+					else
+						busy = true
+						-- The worker may not have attached its channels yet: keep them alive for the
+						-- rest of the process, as the job channels are kept below.
+						if task.events ~= nil then
+							abandonedChannels[#abandonedChannels + 1] = task.events
+							task.events = nil
+						end
+						if task.cancel ~= nil then
+							abandonedChannels[#abandonedChannels + 1] = task.cancel
+							task.cancel = nil
+						end
+					end
+				elseif task.status == "queued" then
+					task.status = "cancelled"
+				end
+			end
 		end
 		local handle = job.handle
 		local live = false
 		if handle ~= nil then
 			job.handle = nil
+			if job.poolEntry ~= nil then
+				releasePoolEntry(job.poolEntry)
+				job.poolEntry = nil
+			end
 			if handle:done() then
 				pcall(handle.join, handle)
 			else
@@ -1797,14 +3000,28 @@ function Service:shutdown()
 			busy = true
 		end
 	end
+	if self.probeHandle ~= nil then
+		local handle = self.probeHandle
+		self.probeHandle = nil
+		self.probeQueue = {}
+		if handle:done() then
+			pcall(handle.join, handle)
+		else
+			busy = true
+		end
+	end
 	-- Persistent worker states stay alive together: closing one while another job still runs
 	-- could unload a library that job uses. When every worker is idle they all close cleanly;
 	-- when one is still in a transfer the process ends with them, as before.
 	if not busy then
 		for _, pool in pairs(self.pools) do pcall(pool.close, pool) end
+		for _, entry in ipairs(self.downloadDraining) do pcall(entry.pool.close, entry.pool) end
 	end
 	self.pools = {}
+	self.downloadPool = nil
+	self.downloadDraining = {}
 	self.running = nil
+	self.activeTracks = 0
 	self.jobs = {}
 	self.dirty = true
 end
@@ -1915,25 +3132,15 @@ end
 ---@param message beat.AnyMessage
 local function onToggleTrack(self, message)
 	if message.type ~= "ytdl:toggleTrack" then return end
-	local preview = self.preview
-	if preview == nil or preview.playlist == nil then return end
 	local index = message.index
-	local items = preview.playlist.items or {}
-	if type(index) ~= "number" or items[index] == nil then return end
-	preview.selected[index] = not (preview.selected[index] == true)
-	self.dirty = true
+	if type(index) == "number" then self:toggleTrack(index) end
 end
 
 ---@param self beat.ytdl.DownloadsService
 ---@param message beat.AnyMessage
 local function onSelectAll(self, message)
 	if message.type ~= "ytdl:selectAll" then return end
-	local preview = self.preview
-	if preview == nil or preview.playlist == nil then return end
-	local items = preview.playlist.items or {}
-	local value = message.value == true
-	for at = 1, #items do preview.selected[at] = value end
-	self.dirty = true
+	self:selectAll(message.value == true)
 end
 
 ---@param self beat.ytdl.DownloadsService

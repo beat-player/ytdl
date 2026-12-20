@@ -121,6 +121,8 @@ end
 ---@field resultMeta wonderland.StyleBuilder
 ---@field resultTrailingWidth number
 ---@field resultButtonWidth number
+---@field resultInactiveButton wonderland.StyleBuilder
+---@field resultInactiveLabel wonderland.StyleBuilder
 ---@field moreRowHeight number
 ---@field moreRow wonderland.StyleBuilder
 ---@field previewBackHeight number
@@ -146,6 +148,12 @@ end
 ---@field trackSubtitle wonderland.StyleBuilder
 ---@field trackIndex wonderland.StyleBuilder
 ---@field trackDuration wonderland.StyleBuilder
+---@field trackTitleMuted wonderland.StyleBuilder
+---@field trackSubtitleMuted wonderland.StyleBuilder
+---@field trackTextWidthMuted number
+---@field trackStatus wonderland.StyleBuilder
+---@field trackBoxDisabled wonderland.StyleBuilder
+---@field trackTargetDisabled wonderland.StyleBuilder
 ---@field previewActionsHeight number
 ---@field previewActions wonderland.StyleBuilder
 ---@field previewSelectButtonWidth number
@@ -178,6 +186,8 @@ end
 ---@field jobStatusError wonderland.StyleBuilder
 ---@field jobDetail wonderland.StyleBuilder
 ---@field jobDetailError wonderland.StyleBuilder
+---@field jobProblemFailed wonderland.StyleBuilder
+---@field jobProblemSkipped wonderland.StyleBuilder
 ---@field jobActionsHeight number
 ---@field jobActions wonderland.StyleBuilder
 ---@field jobMatchWidth number
@@ -232,7 +242,8 @@ local function buildStyles(ctx, column, mobile)
 	local metaWidth = ctx:px(44)
 	local countWidth = mobile and ctx:px(78) or ctx:px(96)
 	local chevronWidth = mobile and 0 or ctx:px(20)
-	local resultButtonWidth = mobile and ctx:px(76) or ctx:px(92)
+	-- Wide enough for the longest state the button shows, "Downloading…", with some padding.
+	local resultButtonWidth = mobile and ctx:px(96) or ctx:px(112)
 	local resultTextWidth = math.max(
 		ctx:px(72),
 		rowInner - resultThumbW - countWidth - (chevronWidth > 0 and chevronWidth or 0)
@@ -265,9 +276,13 @@ local function buildStyles(ctx, column, mobile)
 		ctx:px(60),
 		trackInner - trackCheckboxTarget - trackIndexWidth - trackThumbW - trackDurationWidth - trackGap * 4
 	)
+	-- A row that cannot be downloaded says why where its duration would be, which takes more room.
+	local trackStatusWidth = mobile and ctx:px(84) or ctx:px(100)
+	local trackTextWidthMuted = math.max(ctx:px(40), trackTextWidth + trackDurationWidth - trackStatusWidth)
 	local previewActionsHeight = ctx:px(36)
-	local previewSelectButtonWidth = ctx:px(136)
-	local previewDownloadWidth = ctx:px(152)
+	-- At phone width the buttons are sized to their labels so "N of M selected" fits between them.
+	local previewSelectButtonWidth = mobile and ctx:px(112) or ctx:px(136)
+	local previewDownloadWidth = mobile and ctx:px(128) or ctx:px(152)
 	local previewSelectedWidth = math.max(
 		ctx:px(60),
 		column - previewSelectButtonWidth - previewDownloadWidth - ctx:px(8) * 3
@@ -346,6 +361,10 @@ local function buildStyles(ctx, column, mobile)
 		resultMeta = ctx:s():w(metaWidth):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis():justify("end"),
 		resultTrailingWidth = countWidth,
 		resultButtonWidth = resultButtonWidth,
+		resultInactiveButton = sty()
+			:row():w(resultButtonWidth):h(ctx:px(28)):justify("center"):align("center"):radius(ctx:radius("sm"))
+			:bg(ctx:color("hover")):border(ctx:px(1), ctx:color("border")),
+		resultInactiveLabel = ctx:s():text(mobile and ctx:type("xs") or ctx:type("sm")):weight("semibold"):fg(ctx:color("muted")),
 		moreRowHeight = moreRowHeight,
 		moreRow = sty():row():w(column):h(moreRowHeight):align("center"):justify("start"),
 		previewBackHeight = previewBackHeight,
@@ -375,6 +394,12 @@ local function buildStyles(ctx, column, mobile)
 		trackSubtitle = ctx:s():w(trackTextWidth):h(ctx:px(16)):text(ctx:type("xs")):fg(ctx:color("muted")):ellipsis(),
 		trackIndex = ctx:s():w(trackIndexWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis():justify("end"),
 		trackDuration = ctx:s():w(trackDurationWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis():justify("end"),
+		trackTextWidthMuted = trackTextWidthMuted,
+		trackTitleMuted = ctx:s():w(trackTextWidthMuted):h(ctx:px(18)):text(ctx:type("sm")):weight("semibold"):fg(ctx:color("muted")):ellipsis(),
+		trackSubtitleMuted = ctx:s():w(trackTextWidthMuted):h(ctx:px(16)):text(ctx:type("xs")):fg(ctx:color("muted")):ellipsis(),
+		trackStatus = ctx:s():w(trackStatusWidth):h(ctx:px(18)):text(ctx:type("xs")):weight("semibold"):fg(ctx:color("muted")):ellipsis():justify("end"),
+		trackBoxDisabled = sty():size(trackCheckboxSize, trackCheckboxSize):radius(ctx:radius("sm")):border(ctx:px(1.5), ctx:color("border")),
+		trackTargetDisabled = sty():size(trackCheckboxTarget, trackCheckboxTarget):align("center"):justify("center"),
 		previewActionsHeight = previewActionsHeight,
 		previewActions = sty():row():w(column):h(previewActionsHeight):gap(ctx:px(8)):align("center"):justify("space-between"),
 		previewSelectButtonWidth = previewSelectButtonWidth,
@@ -406,11 +431,13 @@ local function buildStyles(ctx, column, mobile)
 		jobStatusRowCancel = statusRowStyle(statusWidth + statusGap + jobCancelWidth),
 		jobStatusRowDismiss = statusRowStyle(statusWidth + statusGap + jobDismissSize),
 		jobLabel = ctx:s():w(jobLabelWidth):h(ctx:px(22)):text(ctx:type("base")):weight("semibold"):fg(ctx:color("text")):ellipsis(),
-		jobStatus = ctx:s():w(statusWidth):h(ctx:px(18)):text(ctx:type("xs")):fg(ctx:color("muted")):ellipsis():justify("end"),
-		jobStatusDone = ctx:s():w(statusWidth):h(ctx:px(18)):text(ctx:type("xs")):fg(ctx:color("success")):ellipsis():justify("end"),
-		jobStatusError = ctx:s():w(statusWidth):h(ctx:px(18)):text(ctx:type("xs")):fg(ctx:color("danger")):ellipsis():justify("end"),
+		jobStatus = ctx:s():w(statusWidth):text(ctx:type("xs")):fg(ctx:color("muted")):ellipsis():justify("end"),
+		jobStatusDone = ctx:s():w(statusWidth):text(ctx:type("xs")):fg(ctx:color("success")):ellipsis():justify("end"),
+		jobStatusError = ctx:s():w(statusWidth):text(ctx:type("xs")):fg(ctx:color("danger")):ellipsis():justify("end"),
 		jobDetail = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("muted")):ellipsis(),
 		jobDetailError = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("danger")),
+		jobProblemFailed = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("danger")):ellipsis(),
+		jobProblemSkipped = ctx:s():w(jobInner):h(detailLineHeight):text(detailSize):fg(ctx:color("muted")):ellipsis(),
 		jobActionsHeight = jobActionsHeight,
 		jobActions = sty():row():w(jobInner):h(jobActionsHeight):gap(ctx:px(8)):align("center"):justify("end"),
 		jobMatchWidth = jobMatchWidth,
@@ -524,6 +551,21 @@ local function wrapMessage(value, size, width)
 	wrappedMessages[key] = result
 	wrappedCount = wrappedCount + 1
 	return result.text, result.lines
+end
+
+-- What a preview row that cannot be downloaded shows in place of its duration.
+---@type table<"age_restricted"|"private"|"unavailable", string>
+local UNPLAYABLE_LABELS = { age_restricted = "Age-restricted", private = "Private", unavailable = "Unavailable" }
+
+-- A finished album card lists at most this many failed or skipped tracks, then how many more.
+local PROBLEM_LINES = 5
+
+---@param state "queued"|"active"|"done"
+---@return string
+local function downloadButtonLabel(state)
+	if state == "active" then return "Downloading…" end
+	if state == "queued" then return "Queued" end
+	return "Downloaded"
 end
 
 ---@type beat.PageSurface
@@ -792,21 +834,30 @@ local function searchContentView(styles, app, ctx, service, state, column)
 		else
 			local duration = type(item.duration) == "number" and byteFormat.clock(item.duration) or ""
 			rowChildren[#rowChildren + 1] = text(duration):style(styles.resultMeta)
+			local stateOfItem = service ~= nil and service:downloadState(item.id, "video") or nil
 			local downloadMessage = {
 				type = "ytdl:enqueue",
 				custom = true,
 				input = meta.videoUrl(item.id) or "",
 				format = state.format
 			}
-			rowChildren[#rowChildren + 1] = ui.button(ctx, {
-				label = "Download",
-				onClick = downloadMessage,
-				height = ctx:px(28),
-				width = styles.resultButtonWidth
-			})
-			local row = div():style(styles.resultRow):hover(styles.resultRowHover)
-				:onClick(downloadMessage):children(rowChildren)
-			children[#children + 1] = row
+			if stateOfItem == nil then
+				rowChildren[#rowChildren + 1] = ui.button(ctx, {
+					label = "Download",
+					onClick = downloadMessage,
+					height = ctx:px(28),
+					width = styles.resultButtonWidth
+				})
+				local row = div():style(styles.resultRow):hover(styles.resultRowHover)
+					:onClick(downloadMessage):children(rowChildren)
+				children[#children + 1] = row
+			else
+				rowChildren[#rowChildren + 1] = div():style(styles.resultInactiveButton):children({
+					text(downloadButtonLabel(stateOfItem)):style(styles.resultInactiveLabel)
+				})
+				local row = div():style(styles.resultRow):children(rowChildren)
+				children[#children + 1] = row
+			end
 		end
 	end
 
@@ -895,25 +946,43 @@ local function previewView(styles, app, ctx, service, preview, state, column)
 		local rowGap = ctx:px(2)
 		local trackRows = {}
 		local selectedCount = 0
+		local selectable = 0
 		for at, item in ipairs(items) do
-			local checked = preview.selected[at] == true
-			if checked then selectedCount = selectedCount + 1 end
 			local index = type(item.index) == "number" and item.index or at
-			local row = div():style(styles.trackRow):hover(styles.trackRowHover):children({
-				ui.checkbox(ctx, {
-					checked = checked,
-					onClick = { type = "ytdl:toggleTrack", custom = true, index = at },
-					size = styles.trackCheckboxSize,
-					target = styles.trackCheckboxTarget
-				}),
-				text(tostring(index)):style(styles.trackIndex),
-				thumbnailBox(app, service, item.id, styles.trackThumbW, styles.trackThumbH),
-				div():style(sty():column():w(styles.trackTextWidth):h(ctx:px(34)):justify("center")):children({
-					text(type(item.title) == "string" and item.title or ""):style(styles.trackTitle),
-					text(type(item.channel) == "string" and item.channel or ""):style(styles.trackSubtitle)
-				}),
-				text(type(item.duration) == "number" and byteFormat.clock(item.duration) or ""):style(styles.trackDuration)
-			})
+			local unplayable = service:unplayable(item.id)
+			local row
+			if unplayable ~= nil then
+				-- Not downloadable: no box to tick, no hover, and the reason where the duration was.
+				row = div():style(styles.trackRow):children({
+					div():style(styles.trackTargetDisabled):children({ div():style(styles.trackBoxDisabled) }),
+					text(tostring(index)):style(styles.trackIndex),
+					thumbnailBox(app, service, item.id, styles.trackThumbW, styles.trackThumbH),
+					div():style(sty():column():w(styles.trackTextWidthMuted):h(ctx:px(34)):justify("center")):children({
+						text(type(item.title) == "string" and item.title or ""):style(styles.trackTitleMuted),
+						text(type(item.channel) == "string" and item.channel or ""):style(styles.trackSubtitleMuted)
+					}),
+					text(UNPLAYABLE_LABELS[unplayable]):style(styles.trackStatus)
+				})
+			else
+				selectable = selectable + 1
+				local checked = preview.selected[at] == true
+				if checked then selectedCount = selectedCount + 1 end
+				row = div():style(styles.trackRow):hover(styles.trackRowHover):children({
+					ui.checkbox(ctx, {
+						checked = checked,
+						onClick = { type = "ytdl:toggleTrack", custom = true, index = at },
+						size = styles.trackCheckboxSize,
+						target = styles.trackCheckboxTarget
+					}),
+					text(tostring(index)):style(styles.trackIndex),
+					thumbnailBox(app, service, item.id, styles.trackThumbW, styles.trackThumbH),
+					div():style(sty():column():w(styles.trackTextWidth):h(ctx:px(34)):justify("center")):children({
+						text(type(item.title) == "string" and item.title or ""):style(styles.trackTitle),
+						text(type(item.channel) == "string" and item.channel or ""):style(styles.trackSubtitle)
+					}),
+					text(type(item.duration) == "number" and byteFormat.clock(item.duration) or ""):style(styles.trackDuration)
+				})
+			end
 			trackRows[#trackRows + 1] = row
 		end
 		local listHeight = listPad * 2 + #items * styles.trackRowHeight + math.max(0, #items - 1) * rowGap
@@ -925,20 +994,21 @@ local function previewView(styles, app, ctx, service, preview, state, column)
 		blocks[#blocks + 1] = list
 		heights[#heights + 1] = listHeight
 
-		local allSelected = selectedCount == #items and #items > 0
+		local allSelected = selectedCount == selectable and selectable > 0
 		local selectMessage = {
 			type = "ytdl:selectAll",
 			custom = true,
 			value = not allSelected
 		}
-		local selectedText = selectedCount .. " of " .. tostring(#items) .. " selected"
+		local selectedText = selectedCount .. " of " .. tostring(selectable) .. " selected"
 		local downloadMessage = {
 			type = "ytdl:downloadPlaylist",
 			custom = true,
 			format = state.format
 		}
 		local downloadButton
-		if selectedCount > 0 then
+		local playlistState = service:downloadState(playlist.id, "playlist")
+		if playlistState == nil and selectedCount > 0 then
 			downloadButton = ui.button(ctx, {
 				label = "Download album",
 				onClick = downloadMessage,
@@ -947,12 +1017,13 @@ local function previewView(styles, app, ctx, service, preview, state, column)
 				width = styles.previewDownloadWidth
 			})
 		else
+			local label = playlistState ~= nil and downloadButtonLabel(playlistState) or "Download album"
 			downloadButton = div():style(styles.disabledButton):children({
-				text("Download album"):style(styles.disabledLabel)
+				text(label):style(styles.disabledLabel)
 			})
 		end
 		local actions = div():style(styles.previewActions):children({
-			div():style(sty():row():h(ctx:px(30)):gap(ctx:px(10)):align("center")):children({
+			div():style(sty():row():h(styles.previewActionsHeight):gap(ctx:px(10)):align("center")):children({
 				ui.button(ctx, {
 					label = allSelected and "Clear selection" or "Select all",
 					onClick = selectMessage,
@@ -961,7 +1032,7 @@ local function previewView(styles, app, ctx, service, preview, state, column)
 					width = styles.previewSelectButtonWidth
 				}),
 				text(selectedText):style(
-					sty():w(styles.previewSelectedWidth):h(ctx:px(18)):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis()
+					sty():w(styles.previewSelectedWidth):text(ctx:type("sm")):fg(ctx:color("muted")):ellipsis()
 				)
 			}),
 			downloadButton
@@ -1075,6 +1146,22 @@ local function downloadsView(styles, app, ctx, service, column)
 				panelChildren[#panelChildren + 1] = text(detailText):style(detailStyle)
 				contentHeight += panelGap + detailHeight
 			end
+			local problems = job.problems
+			if problems ~= nil then
+				local lines = {}
+				for problemAt, problem in ipairs(problems) do
+					if problemAt > PROBLEM_LINES then break end
+					local failed = problem.kind == "failed"
+					local line = (failed and "Failed: " or "Skipped: ") .. problem.title .. " — " .. problem.reason
+					lines[#lines + 1] = text(line):style(failed and styles.jobProblemFailed or styles.jobProblemSkipped)
+				end
+				if #problems > PROBLEM_LINES then
+					lines[#lines + 1] = text("and " .. tostring(#problems - PROBLEM_LINES) .. " more"):style(styles.jobProblemSkipped)
+				end
+				local listHeight = styles.detailLineHeight * #lines
+				panelChildren[#panelChildren + 1] = div():style(sty():column():w(detailWidth):h(listHeight)):children(lines)
+				contentHeight += panelGap + listHeight
+			end
 
 			local barValue
 			local indeterminate = false
@@ -1088,8 +1175,12 @@ local function downloadsView(styles, app, ctx, service, column)
 			elseif job.status == "cancelled" then
 				barValue = 0
 			elseif job.status == "downloading" or job.status == "cancelling" then
-				barValue = byteFormat.fraction(job.received, job.total)
-				indeterminate = barValue == nil
+				if type(job.fraction) == "number" then
+					barValue = job.fraction
+				else
+					barValue = byteFormat.fraction(job.received, job.total)
+					indeterminate = barValue == nil
+				end
 			elseif job.status == "starting" or job.status == "adding" then
 				indeterminate = true
 			end

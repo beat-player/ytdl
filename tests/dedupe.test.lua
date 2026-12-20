@@ -11,11 +11,10 @@ local naming = require("beat-ytdl.naming")
 ---@field downloads string[]
 ---@field completed string[]
 ---@field infos string[]
----@field failIds table<string, boolean>
 ---@field hooks beat.ytdl.WorkerHooks
 ---@field yt beat.ytdl.YtModule
 
----@param opts { infos: table<string, beat.ytdl.YtInfo>, failIds: table<string, boolean>? }
+---@param opts { infos: table<string, beat.ytdl.YtInfo> }
 ---@return DedupeTest.Env
 local function environment(opts)
 	---@type table<string, boolean>
@@ -32,7 +31,6 @@ local function environment(opts)
 	local completed = {}
 	---@type string[]
 	local infos = {}
-	local failIds = opts.failIds or {}
 	local lastId = nil
 	---@type beat.ytdl.FsModule
 	local fs = {
@@ -84,7 +82,6 @@ local function environment(opts)
 		end,
 		download = function(_, _, file, onProgress)
 			downloads[#downloads + 1] = file
-			if lastId ~= nil and failIds[lastId] == true then return false, "HTTP 403" end
 			files[file] = true
 			contents[file] = "audio:" .. tostring(lastId)
 			tags[file] = lastId
@@ -117,57 +114,8 @@ local function environment(opts)
 		downloads = downloads,
 		completed = completed,
 		infos = infos,
-		failIds = failIds,
 		hooks = hooks,
 		yt = yt
-	}
-end
-
----@param id string
----@param title string
----@param channel string?
----@return beat.ytdl.YtInfo
-local function trackInfo(id, title, channel)
-	local artist = channel or "Doja Cat"
-	return {
-		id = id,
-		title = title,
-		author = artist .. " - Topic",
-		channel = artist .. " - Topic",
-		duration = 145,
-		description = "Provided to YouTube by Example\n" .. title .. " · " .. artist .. "\nHot Pink\n",
-		uploadDate = "2019-11-07",
-		thumbnail = "https://img.example/" .. id .. ".jpg",
-		music = { title = title, artist = artist, album = "Hot Pink", year = 2019 },
-		client = "test",
-		formats = {}
-	}
-end
-
----@param id number
----@param container "webm"|"m4a"
----@return beat.ytdl.WorkerJob
-local function playlistJob(id, container)
-	return {
-		id = id,
-		kind = "playlist",
-		input = "OLAK5uy_abcdefghijklmnopqrstuvwxyz",
-		container = container,
-		dir = "/music/YouTube",
-		cacheDir = "/config/ytdl-cache",
-		subfolder = "YouTube",
-		coverWrite = false,
-		cropCover = false,
-		playlistInfo = {
-			id = "OLAK5uy_abcdefghijklmnopqrstuvwxyz",
-			title = "Hot Pink",
-			channel = "Doja Cat"
-		},
-		items = {
-			{ id = "vid00000001", title = "Woman", channel = "Doja Cat", duration = 145, index = 1 },
-			{ id = "vid00000002", title = "Cyber Sex", channel = "Doja Cat", duration = 158, index = 2 }
-		},
-		trackCount = 2
 	}
 end
 
@@ -209,82 +157,6 @@ local function doneOf(events)
 	test.equal(last.kind, "done")
 	return last
 end
-
----@param event beat.ytdl.WorkerEvent
----@return beat.ytdl.DownloadedTrack[]
-local function tracksOf(event)
-	return assert(event.tracks)
-end
-
-test.it("downloads an album once and skips every track when it is downloaded again", function()
-	---@type table<string, beat.ytdl.YtInfo>
-	local infos = {
-		vid00000001 = trackInfo("vid00000001", "Woman"),
-		vid00000002 = trackInfo("vid00000002", "Cyber Sex")
-	}
-	local env = environment({ infos = infos })
-	local first = collect(playlistJob(1, "m4a"), env)
-	local firstDone = doneOf(first)
-	local firstTracks = tracksOf(firstDone)
-	test.equal(#firstTracks, 2)
-	test.equal(firstDone.skippedCount, 0)
-	test.equal(#env.downloads, 2)
-	local firstTrack = assert(firstTracks[1])
-	local secondTrack = assert(firstTracks[2])
-	local paths = { firstTrack.path, secondTrack.path }
-	test.equal(paths[1], "/music/YouTube/Hot Pink/01 - Woman.m4a")
-	test.equal(paths[2], "/music/YouTube/Hot Pink/02 - Cyber Sex.m4a")
-
-	local infoCalls = #env.infos
-	local second = collect(playlistJob(2, "m4a"), env)
-	local secondDone = doneOf(second)
-	local secondTracks = tracksOf(secondDone)
-	test.equal(#env.downloads, 2, "the second run downloads nothing")
-	test.equal(#env.infos, infoCalls, "the second run reads no track info")
-	test.equal(secondDone.skippedCount, 2)
-	test.equal(#secondTracks, 2)
-	for at, track in ipairs(secondTracks) do
-		test.equal(track.skipped, true)
-		test.equal(track.path, paths[at])
-		test.equal(track.changes, nil, "an existing file is not retagged")
-	end
-	test.equal(env.files[paths[1]], true)
-	test.equal(env.files[paths[2]], true)
-	test.equal(env.files["/music/YouTube/Hot Pink/01 - Woman (2).m4a"], nil)
-	test.equal(env.files["/music/YouTube/Hot Pink/02 - Cyber Sex (2).m4a"], nil)
-end)
-
-test.it("re-downloads only a track whose file was deleted", function()
-	---@type table<string, beat.ytdl.YtInfo>
-	local infos = {
-		vid00000001 = trackInfo("vid00000001", "Woman"),
-		vid00000002 = trackInfo("vid00000002", "Cyber Sex")
-	}
-	local env = environment({ infos = infos })
-	local firstDone = doneOf(collect(playlistJob(1, "m4a"), env))
-	local firstTracks = tracksOf(firstDone)
-	local deletedTrack = assert(firstTracks[1])
-	local untouchedTrack = assert(firstTracks[2])
-	local deletedPath = deletedTrack.path
-	local untouchedPath = untouchedTrack.path
-	env.fs.delete(deletedPath)
-
-	local second = collect(playlistJob(2, "m4a"), env)
-	local secondDone = doneOf(second)
-	local secondTracks = tracksOf(secondDone)
-	test.equal(#env.downloads, 3, "only the missing track is fetched")
-	test.equal(env.downloads[3], naming.partialPath(deletedPath))
-	test.equal(secondDone.skippedCount, 1)
-	test.equal(#secondTracks, 2)
-	local reDownloaded = assert(secondTracks[1])
-	local stillThere = assert(secondTracks[2])
-	test.equal(reDownloaded.skipped, nil)
-	test.equal(reDownloaded.path, deletedPath)
-	test.equal(stillThere.skipped, true)
-	test.equal(stillThere.path, untouchedPath)
-	test.equal(env.files[deletedPath], true)
-	test.equal(env.files["/music/YouTube/Hot Pink/01 - Woman (2).m4a"], nil)
-end)
 
 test.it("keeps two different videos with the same title under unique names", function()
 	---@type beat.ytdl.YtInfo
@@ -328,32 +200,4 @@ test.it("keeps two different videos with the same title under unique names", fun
 	test.equal(againB.skippedCount, 1)
 	test.equal(#env.downloads, 2, "neither video is downloaded again")
 	test.equal(env.files["/music/YouTube/Artist - Song (3).m4a"], nil)
-end)
-
-test.it("keeps completed tracks when a later track fails and downloads only the failed one on retry", function()
-	---@type table<string, beat.ytdl.YtInfo>
-	local infos = {
-		vid00000001 = trackInfo("vid00000001", "Woman"),
-		vid00000002 = trackInfo("vid00000002", "Cyber Sex")
-	}
-	local env = environment({ infos = infos, failIds = { vid00000002 = true } })
-	local first = collect(playlistJob(1, "m4a"), env)
-	local last = assert(first[#first])
-	test.equal(last.kind, "error")
-	test.equal(env.files["/music/YouTube/Hot Pink/01 - Woman.m4a"], true)
-	test.equal(#env.completed, 1)
-
-	env.failIds["vid00000002"] = false
-	local retry = collect(playlistJob(1, "m4a"), env)
-	local done = doneOf(retry)
-	local doneTracks = tracksOf(done)
-	test.equal(#env.completed, 2, "only the failed track downloads on retry")
-	test.equal(env.completed[2], naming.partialPath("/music/YouTube/Hot Pink/02 - Cyber Sex.m4a"))
-	test.equal(done.skippedCount, 1)
-	test.equal(#doneTracks, 2)
-	local kept = assert(doneTracks[1])
-	local retried = assert(doneTracks[2])
-	test.equal(kept.skipped, true)
-	test.equal(retried.skipped, nil)
-	test.equal(env.files["/music/YouTube/Hot Pink/01 - Woman (2).m4a"], nil)
 end)

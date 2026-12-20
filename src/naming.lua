@@ -123,15 +123,22 @@ end
 
 --- The hidden temporary file a download writes before moving it into place: it keeps the final
 --- extension so Android's scoped storage accepts it in a shared media folder, and the leading
---- dot keeps the scanner from reading a half-written file.
+--- dot keeps the scanner from reading a half-written file. An optional token sits before `.part`
+--- so two parallel downloads that pick the same title never share a temporary file.
 ---@param path string
+---@param token string?
 ---@return string
-function naming.partialPath(path)
+function naming.partialPath(path, token)
 	local dir, base = path:match("^(.*[/\\])([^/\\]+)$")
 	if dir == nil then dir, base = "", path end
 	local stem, ext = base:match("^(.+)(%.[^%.]+)$")
 	if stem == nil or stem == "" then stem, ext = base, "" end
-	return dir .. "." .. stem .. ".part" .. ext
+	local middle = ""
+	if type(token) == "string" then
+		local cleanToken = clean(token)
+		if cleanToken ~= "" then middle = "." .. cleanToken end
+	end
+	return dir .. "." .. stem .. middle .. ".part" .. ext
 end
 
 --- The hidden raw stream name yt writes beside a download before remuxing it, with the raw

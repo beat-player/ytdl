@@ -1,9 +1,10 @@
 -- The plugin's settings card on the Plugins page: where downloads go inside the music folder, the
--- format a new download starts with, whether thumbnails are cropped square, and whether finished
--- albums are matched on MusicBrainz automatically. The format control is the same floating
--- dropdown the downloads page uses. The card is given only a theme and a width (not the window's
--- UI context), so it builds its rows from wonderland directly, the way beat's own settings cards
--- do.
+-- format a new download starts with, whether thumbnails are cropped square, how many tracks
+-- download at once, and whether finished albums are matched on MusicBrainz automatically. The
+-- format control is the same floating dropdown the downloads page uses, and the concurrency
+-- stepper follows the MusicBrainz plugin's settings card. The card is given only a theme and a
+-- width (not the window's UI context), so it builds its rows from wonderland directly, the way
+-- beat's own settings cards do.
 local wonderland = require("wonderland")
 local ui = require("beat-ui")
 local settingsList = require("beat.app.components.settings_list")
@@ -34,6 +35,25 @@ local function submitSubfolder() return nil end
 local ROW_HEIGHT = 34
 local BUTTON_HEIGHT = 32
 local GAP = 10
+local MIN_PARALLEL = 1
+local MAX_PARALLEL = 4
+local DEFAULT_PARALLEL = 3
+
+---@param value unknown
+---@return number
+local function parallelOf(value)
+	local number = nil
+	if type(value) == "number" then
+		number = value
+	elseif type(value) == "string" then
+		number = tonumber(value)
+	end
+	if number == nil or number ~= number then number = DEFAULT_PARALLEL end
+	number = math.floor(number + 0.5)
+	if number < MIN_PARALLEL then return MIN_PARALLEL end
+	if number > MAX_PARALLEL then return MAX_PARALLEL end
+	return number
+end
 
 ---@class beat.ytdl.SettingsStyles
 ---@field column wonderland.StyleBuilder
@@ -145,7 +165,13 @@ end
 ---@type beat.PluginSettingsDefinition
 local settings = {
 	title = "YouTube downloads",
-	defaults = { subfolder = "YouTube", format = "m4a", keepThumbnail = false, autoMatch = true },
+	defaults = {
+		subfolder = "YouTube",
+		format = "m4a",
+		keepThumbnail = false,
+		autoMatch = true,
+		parallelDownloads = DEFAULT_PARALLEL
+	},
 	---@param app beat.App
 	---@param ctx beat.PluginSettingsContext
 	---@return wonderland.Element
@@ -157,6 +183,7 @@ local settings = {
 		local formatValue = values.format == "m4a" and "m4a" or "webm"
 		local keepThumbnail = values.keepThumbnail == true
 		local autoMatch = values.autoMatch ~= false
+		local parallel = parallelOf(values.parallelDownloads)
 		local shown = subfolder ~= "" and subfolder or "YouTube"
 		local window = assert(app.window)
 		local field = div():style(styles.field)
@@ -190,6 +217,30 @@ local settings = {
 		local brainzGap = theme:space(GAP)
 		local brainzLabelWidth = math.max(theme:px(80), ctx.width - toggleWidth - brainzGap)
 		local brainzLabel = theme:s():w(brainzLabelWidth):text(theme:type("sm")):fg(theme:color("text")):ellipsis()
+		local stepButton = theme:px(28)
+		local stepValueWidth = theme:px(36)
+		local stepGap = theme:px(8)
+		local stepControlWidth = stepButton * 2 + stepValueWidth + stepGap * 2
+		local stepLabelWidth = math.max(theme:px(80), ctx.width - stepControlWidth - theme:space(GAP))
+		local stepBase = sty()
+			:size(stepButton, stepButton):radius(theme:radius("sm")):row():align("center"):justify("center")
+			:bg(theme:color("elevated")):border(theme:px(1), theme:color("border"))
+		local stepGlyph = theme:s():text(theme:type("md")):weight("semibold"):fg(theme:color("text"))
+		local stepLabel = theme:s():w(stepLabelWidth):text(theme:type("sm")):fg(theme:color("text")):ellipsis()
+		local stepValue = theme:s():text(theme:type("sm")):weight("semibold"):fg(theme:color("text"))
+		local stepper = div()
+			:style(sty():row():w(stepControlWidth):h(stepButton):gap(stepGap):align("center"):justify("center"))
+			:children({
+				div():style(stepBase)
+					:onClick(ctx.set("parallelDownloads", math.max(MIN_PARALLEL, parallel - 1)))
+					:children({ text("−"):style(stepGlyph) }),
+				div():style(sty():w(stepValueWidth):h(stepButton):row():align("center"):justify("center")):children({
+					text(tostring(parallel)):style(stepValue)
+				}),
+				div():style(stepBase)
+					:onClick(ctx.set("parallelDownloads", math.min(MAX_PARALLEL, parallel + 1)))
+					:children({ text("+"):style(stepGlyph) })
+			})
 		return div():style(styles.column):children({
 			div():style(styles.row):children({
 				text("Subfolder"):style(styles.label),
@@ -207,6 +258,10 @@ local settings = {
 				})
 			}),
 			div():style(styles.row):children({
+				text("Parallel downloads"):style(stepLabel),
+				stepper
+			}),
+			div():style(styles.row):children({
 				text("Tag albums with MusicBrainz after download"):style(brainzLabel),
 				toggle
 			})
@@ -217,7 +272,7 @@ local settings = {
 	---@return number
 	height = function(app, _ctx)
 		local theme = app.services.appearance.theme
-		return theme:px(ROW_HEIGHT) * 4 + theme:space(GAP) * 3
+		return theme:px(ROW_HEIGHT) * 5 + theme:space(GAP) * 4
 	end
 }
 
