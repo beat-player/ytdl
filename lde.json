@@ -1,0 +1,28 @@
+{
+	"name": "beat-ytdl",
+	"version": "0.1.0",
+	"description": "Downloads audio from YouTube into beat's library.",
+	"authors": [
+		"David Cruz <david@bycruz.dev>"
+	],
+	"dependencies": {
+		"yt": {
+			"git": "https://github.com/beat-player/yt.git"
+		},
+		"threading": {
+			"version": "^0.2.4"
+		},
+		"fs": {
+			"version": "^0.3.3"
+		},
+		"path": {
+			"version": "^0.1.0"
+		}
+	},
+	"devDependencies": {
+		"beat": {
+			"git": "https://github.com/bycruz/beat"
+		}
+	},
+	"$schema": "https://raw.githubusercontent.com/lde-org/lde/master/schemas/lde.schema.json"
+}

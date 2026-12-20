@@ -1,0 +1,148 @@
+-- The pure rules for turning what YouTube reports about a video into a file name, a download
+-- folder and tags: no disk, no network, no beat, so the download worker and the tests can both use
+-- them without a running app.
+local naming = {}
+
+-- Long enough for a whole music title while staying under filesystems' 255-byte file name limit
+-- once the extension, a possible duplicate suffix and the folder's own prefix are added.
+local MAX_NAME_BYTES = 120
+
+---@param text string
+---@return string
+local function trim(text)
+	return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+--- Collapses spaces and removes the characters no common filesystem accepts, so the same clean
+--- name is safe on Linux, macOS, Windows and Android's shared storage.
+---@param text string
+---@return string
+local function clean(text)
+	local cleaned = text:gsub("[%c\\/:*?\"<>|]", " "):gsub("%s+", " ")
+	cleaned = cleaned:gsub("^[%.%s]+", ""):gsub("[%.%s]+$", "")
+	return cleaned
+end
+naming.clean = clean
+
+--- Cuts a UTF-8 string to at most `limit` bytes without splitting a code point.
+---@param text string
+---@param limit number
+---@return string
+local function truncateUtf8(text, limit)
+	if #text <= limit then return text end
+	local cut = limit
+	while cut > 0 do
+		local byte = text:byte(cut + 1)
+		if byte == nil or byte < 0x80 or byte >= 0xC0 then break end
+		cut -= 1
+	end
+	local shortened = text:sub(1, cut):gsub("[%.%s]+$", "")
+	if shortened == "" then return text:sub(1, 1) end
+	return shortened
+end
+
+--- Splits a video title into the artist and the track title. YouTube music uploads are usually
+--- `Artist - Title`; when a title has no such split, the channel is the artist and the whole title
+--- is the track's. Both sides must have something in them so `A - ` and ` - B` stay unsplit.
+---@param title string?
+---@param channel string?
+---@return string artist
+---@return string track
+function naming.split(title, channel)
+	local videoTitle = trim(tostring(title or ""))
+	local uploader = trim(tostring(channel or ""))
+	local at = videoTitle:find(" - ", 1, true)
+	if at ~= nil then
+		local left = trim(videoTitle:sub(1, at - 1))
+		local right = trim(videoTitle:sub(at + 3))
+		if left ~= "" and right ~= "" then return left, right end
+	end
+	return uploader, videoTitle
+end
+
+--- The file's stem: `Artist - Title`, or just the title when there is no separate artist, falling
+--- back to the video id when a title cleans away to nothing. `ext` is appended when given.
+---@param artist string?
+---@param title string?
+---@param id string?
+---@param ext string?
+---@return string
+function naming.fileName(artist, title, id, ext)
+	local cleanArtist = clean(tostring(artist or ""))
+	local cleanTitle = clean(tostring(title or ""))
+	local stem
+	if cleanArtist ~= "" and cleanTitle ~= "" then
+		stem = cleanArtist .. " - " .. cleanTitle
+	elseif cleanTitle ~= "" then
+		stem = cleanTitle
+	elseif cleanArtist ~= "" then
+		stem = cleanArtist
+	else
+		stem = clean(tostring(id or ""))
+	end
+	if stem == "" then stem = clean(tostring(id or "")) end
+	if stem == "" then stem = "audio" end
+	stem = truncateUtf8(stem, MAX_NAME_BYTES)
+	if ext == nil or ext == "" then return stem end
+	return stem .. "." .. ext:gsub("[^%w]", "")
+end
+
+--- Picks a file name in a folder that does not overwrite an existing file: `name.ext`, then
+--- `name (2).ext`, and so on. `exists` is given the candidate file name inside the folder.
+---@param artist string?
+---@param title string?
+---@param id string?
+---@param ext string
+---@param exists fun(name: string): boolean
+---@return string
+function naming.availableName(artist, title, id, ext, exists)
+	local stem = naming.fileName(artist, title, id)
+	local name = stem .. "." .. ext
+	if not exists(name) then return name end
+	for number = 2, 999 do
+		local candidate = stem .. " (" .. number .. ")." .. ext
+		if not exists(candidate) then return candidate end
+	end
+	local fallback = clean(tostring(id or ""))
+	if fallback == "" then fallback = "audio" end
+	return stem .. " [" .. fallback .. "]." .. ext
+end
+
+--- A format setting or message value as the container yt downloads: Opus is WebM, AAC is M4A.
+---@param format unknown
+---@return "webm"|"m4a"
+function naming.container(format)
+	if format == "m4a" or format == "aac" then return "m4a" end
+	return "webm"
+end
+
+--- The download folder's path relative to the music root. Nested subfolders are kept, with each
+--- segment cleaned so a setting cannot write outside the root or name an unportable folder. An
+--- empty setting means the default folder.
+---@param subfolder unknown
+---@return string
+function naming.folder(subfolder)
+	local raw = trim(tostring(subfolder or "")):gsub("\\", "/")
+	local segments = {}
+	for segment in raw:gmatch("[^/]+") do
+		local cleaned = clean(segment)
+		if cleaned ~= "" and cleaned ~= "." and cleaned ~= ".." then segments[#segments + 1] = cleaned end
+	end
+	if #segments == 0 then return "YouTube" end
+	return table.concat(segments, "/")
+end
+
+--- The album tag a download gets: the subfolder setting when one is set, otherwise the channel
+--- (or the default folder when a video has no channel either).
+---@param subfolder unknown
+---@param channel string?
+---@return string
+function naming.album(subfolder, channel)
+	local raw = trim(tostring(subfolder or ""))
+	if raw ~= "" then return raw end
+	local uploader = trim(tostring(channel or ""))
+	if uploader ~= "" then return uploader end
+	return "YouTube"
+end
+
+return naming
