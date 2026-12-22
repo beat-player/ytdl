@@ -18,6 +18,9 @@ local metrics = require("beat.app.components.helpers.metrics")
 
 local div, text, sty = wonderland.div, wonderland.text, wonderland.sty
 
+-- How thick a border is, in unscaled pixels: the app's own. A box counts it in its padding.
+local BORDER = 2
+
 ---@class beat.ytdl.FormatAnchor
 ---@field x number
 ---@field y number
@@ -340,11 +343,11 @@ local function buildStyles(ctx, column, mobile)
 		formatWidth = formatWidth,
 		formatHeight = formatHeight,
 		formatButton = sty()
-			:row():w(formatWidth):h(formatHeight):pad(0, formatPad, 0, formatPad):gap(formatGap):align("center")
-			:radius(ctx:radius("sm")):bg(ctx:color("hover")):border(ctx:px(1), ctx:color("border")),
+			:row():w(formatWidth):h(formatHeight):pad(0, formatPad - ctx:px(BORDER), 0, formatPad - ctx:px(BORDER)):gap(formatGap):align("center")
+			:radius(ctx:radius("sm")):bg(ctx:color("hover")):border(ctx:px(BORDER), ctx:color("border")),
 		formatButtonHover = sty()
-			:row():w(formatWidth):h(formatHeight):pad(0, formatPad, 0, formatPad):gap(formatGap):align("center")
-			:radius(ctx:radius("sm")):bg(ctx:color("active")):border(ctx:px(1), ctx:color("border")),
+			:row():w(formatWidth):h(formatHeight):pad(0, formatPad - ctx:px(BORDER), 0, formatPad - ctx:px(BORDER)):gap(formatGap):align("center")
+			:radius(ctx:radius("sm")):bg(ctx:color("active")):border(ctx:px(BORDER), ctx:color("border")),
 		formatLabel = ctx:s():w(formatLabelWidth):text(ctx:type("sm")):weight("semibold"):fg(ctx:color("text")):ellipsis(),
 		iconSize = iconSize,
 		searchRowHeight = searchRowHeight,
@@ -389,7 +392,7 @@ local function buildStyles(ctx, column, mobile)
 		resultButtonWidth = resultButtonWidth,
 		resultInactiveButton = sty()
 			:row():w(resultButtonWidth):h(ctx:px(28)):justify("center"):align("center"):radius(ctx:radius("sm"))
-			:bg(ctx:color("hover")):border(ctx:px(1), ctx:color("border")),
+			:bg(ctx:color("hover")):border(ctx:px(BORDER), ctx:color("border")),
 		resultInactiveLabel = ctx:s():text(mobile and ctx:type("xs") or ctx:type("sm")):weight("semibold"):fg(ctx:color("muted")),
 		moreRowHeight = moreRowHeight,
 		moreRow = sty():row():w(column):h(moreRowHeight):align("center"):justify("start"),
@@ -435,7 +438,7 @@ local function buildStyles(ctx, column, mobile)
 		downloadLabel = ctx:s():text(ctx:type("sm")):weight("semibold"):fg(ctx:color("text")),
 		disabledButton = sty()
 			:row():w(previewDownloadWidth):h(ctx:px(36)):justify("center"):align("center"):radius(ctx:radius("sm"))
-			:bg(ctx:color("hover")):border(ctx:px(1), ctx:color("border")),
+			:bg(ctx:color("hover")):border(ctx:px(BORDER), ctx:color("border")),
 		disabledLabel = ctx:s():text(ctx:type("sm")):weight("semibold"):fg(ctx:color("muted")),
 		downloadsHeadHeight = downloadsHeadHeight,
 		downloadsHead = sty():row():w(column):h(downloadsHeadHeight):align("center"):justify("space-between"),
@@ -444,7 +447,7 @@ local function buildStyles(ctx, column, mobile)
 		emptyHeight = emptyHeight,
 		emptyBox = sty()
 			:row():w(column):h(emptyHeight):align("center"):justify("center"):radius(ctx:radius("md"))
-			:bg(ctx:color("surface")):border(ctx:px(1), ctx:color("border")),
+			:bg(ctx:color("surface")):border(ctx:px(BORDER), ctx:color("border")),
 		emptyText = ctx:s():text(ctx:type("sm")):fg(ctx:color("faint")),
 		jobPanelPad = jobPanelPad,
 		jobPanelGap = jobPanelGap,
@@ -615,7 +618,7 @@ local function pill(app, ctx, styles, label, tone)
 	if box == nil then
 		box = sty()
 			:row():w(width):h(styles.pillHeight):align("center"):justify("center"):radius(ctx:radius("full"))
-			:bg(ctx:color("hover")):border(ctx:px(1), ctx:color("border"))
+			:bg(ctx:color("hover")):border(ctx:px(BORDER), ctx:color("border"))
 		styles.pillBox[width] = box
 	end
 	return div():style(box):children({ text(label):style(face) }), width
@@ -849,8 +852,8 @@ local function messageBox(styles, ctx, column, color, value)
 	local height = styles.messageBoxPad * 2 + styles.detailLineHeight * lines
 	local box = div():style(
 		sty()
-			:row():w(column):h(height):pad(styles.messageBoxPad):radius(ctx:radius("md"))
-			:bg(ctx:color("surface")):border(ctx:px(1), ctx:color("border")):align("center")
+			:row():w(column):h(height):pad(styles.messageBoxPad - ctx:px(BORDER)):radius(ctx:radius("md"))
+			:bg(ctx:color("surface")):border(ctx:px(BORDER), ctx:color("border")):align("center")
 	):children({ text(shown):style(style) })
 	return box, height
 end
@@ -954,8 +957,8 @@ local function searchContentView(styles, app, ctx, service, state, column)
 		+ math.max(0, #search.items - 1) * rowGap
 	local list = div():style(
 		sty()
-			:column():w(column):h(listHeight):pad(listPad):gap(rowGap):radius(ctx:radius("md"))
-			:bg(ctx:color("surface")):border(ctx:px(1), ctx:color("border"))
+			:column():w(column):h(listHeight):pad(listPad - ctx:px(BORDER)):gap(rowGap):radius(ctx:radius("md"))
+			:bg(ctx:color("surface")):border(ctx:px(BORDER), ctx:color("border"))
 	):children(children)
 
 	local blocks = { list }
@@ -1074,8 +1077,8 @@ local function previewView(styles, app, ctx, service, preview, state, column)
 		local listHeight = listPad * 2 + #items * styles.trackRowHeight + math.max(0, #items - 1) * rowGap
 		local list = div():style(
 			sty()
-				:column():w(column):h(listHeight):pad(listPad):gap(rowGap):radius(ctx:radius("md"))
-				:bg(ctx:color("surface")):border(ctx:px(1), ctx:color("border"))
+				:column():w(column):h(listHeight):pad(listPad - ctx:px(BORDER)):gap(rowGap):radius(ctx:radius("md"))
+				:bg(ctx:color("surface")):border(ctx:px(BORDER), ctx:color("border"))
 		):children(trackRows)
 		blocks[#blocks + 1] = list
 		heights[#heights + 1] = listHeight
@@ -1386,8 +1389,8 @@ local function downloadsView(styles, app, ctx, service, column)
 			local panelHeight = panelPad * 2 + contentHeight
 			local panel = div():style(
 				sty()
-					:column():w(column):h(panelHeight):pad(panelPad):gap(panelGap):radius(ctx:radius("md"))
-					:bg(ctx:color("surface")):border(ctx:px(1), ctx:color("border"))
+					:column():w(column):h(panelHeight):pad(panelPad - ctx:px(BORDER)):gap(panelGap):radius(ctx:radius("md"))
+					:bg(ctx:color("surface")):border(ctx:px(BORDER), ctx:color("border"))
 			):children(panelChildren)
 			blocks[#blocks + 1] = panel
 			heights[#heights + 1] = panelHeight
@@ -1409,7 +1412,8 @@ end
 function page.view(app, pageInstance, window)
 	local state = pageInstance.state
 	local ctx = app:ui(window)
-	local column = math.max(ctx:px(240), math.min(ctx.contentWidth, ctx:px(760)))
+	-- As wide as the app's own pages, from the same edge.
+	local column = math.max(ctx:px(240), ctx.contentWidth)
 	local styles = cache.of(ctx, buildStyles, "ytdlPage", column, ctx.mobile)
 	local service = downloads.instance
 	local gap = styles.gap
@@ -1444,8 +1448,7 @@ function page.view(app, pageInstance, window)
 	totalHeight += gap * (#elements - 1)
 	local body = div():style(sty():column():w(column):h(totalHeight):gap(gap)):children(elements)
 	app.services.scroll:setLimit(app:pageKey(), math.max(0, totalHeight + ctx:space(20) + ctx:space(32) - ctx.contentHeight))
-	if ctx.mobile then return body end
-	return div():style(sty():row():wrel(1.0):h(totalHeight):justify("center")):children({ body })
+	return body
 end
 
 return page

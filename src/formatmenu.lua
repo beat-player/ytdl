@@ -138,8 +138,8 @@ function surface.view(app, overlay, window)
 	local panel = div()
 		:style(
 			sty()
-				:w(width):h(height):column():pad(padding):gap(gap):radius(theme:radius("md"))
-				:bg(theme:color("elevated")):border(theme:px(1), theme:color("border"))
+				:w(width):h(height):column():pad(padding - theme:px(2)):gap(gap):radius(theme:radius("md"))
+				:bg(theme:color("elevated")):border(theme:px(2), theme:color("border"))
 				:shadow(0, theme:px(12), theme:px(32), "#00000080")
 		):onClick(KEEP):children(rows)
 
