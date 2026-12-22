@@ -21,7 +21,7 @@ return beat.plugin({
 		handle.nav({
 			id = "ytdl:downloads",
 			title = "Downloads",
-			icon = "musicalNote",
+			icon = "youtube",
 			page = { kind = "ytdl:downloads" },
 			order = 60
 		})
