@@ -716,13 +716,14 @@ end
 ---@param ctx beat.ui.Context
 ---@param styles beat.ytdl.PageStyles
 ---@param column number
+---@param key string # The page's, which is what it scrolls under
 ---@return beat.ytdl.FormatAnchor
-local function formatAnchor(app, ctx, styles, column)
+local function formatAnchor(app, ctx, styles, column, key)
 	local theme = ctx.theme
 	local screen = platform.screen()
 	local inset = screen ~= nil and type(screen.top) == "number" and screen.top or 0
 	local topbar = ctx.mobile and inset or (theme:px(64) + inset)
-	local scroll = app.services.scroll:offset(app:pageKey())
+	local scroll = app.services.scroll:offset(key)
 	-- Measured from the left: the content box starts after the sidebar and the page padding, while
 	-- its right edge also gives way to the body's scroll bar.
 	local contentLeft = metrics.sidebarWidth(app, ctx.width) + metrics.pad(app, ctx.width)
@@ -1427,7 +1428,7 @@ function page.view(app, pageInstance, window)
 		heights[#heights + 1] = height
 	end
 
-	state.formatAnchor = formatAnchor(app, ctx, styles, column)
+	state.formatAnchor = formatAnchor(app, ctx, styles, column, pageInstance.kind)
 	add(headerView(styles, ctx, state, column, app:overlay("ytdl:formatMenu") ~= nil), styles.headerHeight)
 	local controls, controlsHeight = searchControlsView(styles, app, ctx, service, column)
 	add(controls, controlsHeight)
@@ -1447,7 +1448,7 @@ function page.view(app, pageInstance, window)
 	for _, height in ipairs(heights) do totalHeight = totalHeight + height end
 	totalHeight += gap * (#elements - 1)
 	local body = div():style(sty():column():w(column):h(totalHeight):gap(gap)):children(elements)
-	app.services.scroll:setLimit(app:pageKey(), math.max(0, totalHeight + ctx:space(20) + ctx:space(32) - ctx.contentHeight))
+	app.services.scroll:setLimit(pageInstance.kind, math.max(0, totalHeight + ctx:space(20) + ctx:space(32) - ctx.contentHeight))
 	return body
 end
 
